@@ -343,3 +343,22 @@ describe('createBuildStageTask', () => {
         });
     });
 });
+
+
+describe('restored Web OpenPaaS upload stages', () => {
+    it.each(['web-mobile', 'web-desktop'])('loads persisted bridge token for %s upload and merges runtime credentials', async (platform) => {
+        jest.clearAllMocks();
+        const { createBuildStageTask } = await import('../index');
+        const saved = { platform, packages: { [platform]: { appid: 'game-id', bridgeBuildToken: 'build-token', accessToken: 'old' } } };
+        mockReadJSONSync.mockReturnValue(saved);
+        mockGetBuildStageWithHookTasks.mockReturnValue({ name: 'upload', hook: 'upload', parallelism: 'all' });
+        mockGetHooksInfo.mockReturnValue({ pkgNameOrder: [], infos: {} });
+        const task = await createBuildStageTask('upload-id', 'upload', {
+            platform: platform as any,
+            dest: 'build/' + platform,
+            packages: { [platform]: { accessToken: 'fresh' } },
+        });
+        expect(mockReadJSONSync).toHaveBeenCalledWith(join('raw:build/' + platform, 'cocos.compile.config.json'));
+        expect(task.options!.packages[platform]).toEqual({ appid: 'game-id', bridgeBuildToken: 'build-token', accessToken: 'fresh' });
+    });
+});

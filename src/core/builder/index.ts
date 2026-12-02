@@ -180,7 +180,7 @@ export async function buildBundleOnly(bundleOptions: IBundleBuildOptions): Promi
 }
 
 export async function createBuildStageTask(taskId: string, stageName: string, options: IBuildStageOptions) {
-    return createBuildStageTaskWithBuildOptions(taskId, stageName, options, readBuildOptionsForBuildStage(options));
+    return createBuildStageTaskWithBuildOptions(taskId, stageName, options, readBuildOptionsForBuildStage(options, stageName));
 }
 
 async function createBuildStageTaskWithBuildOptions(taskId: string, stageName: string, options: IBuildStageOptions, buildOptions?: IBuildTaskOption<any>) {
@@ -199,10 +199,10 @@ async function createBuildStageTaskWithBuildOptions(taskId: string, stageName: s
     });
 }
 
-function readBuildOptionsForBuildStage(options: IBuildStageOptions) {
+function readBuildOptionsForBuildStage(options: IBuildStageOptions, stageName: string) {
     options.dest = utils.Path.resolveToRaw(options.dest);   // 顺便补回这行
     let buildOptions;
-    if (options.platform.startsWith('web')) {
+    if (options.platform.startsWith('web') && stageName !== 'upload' && stageName !== 'publish') {
         buildOptions = { platform: options.platform, packages: {} } as any;
     } else {
         buildOptions = readBuildTaskOptions(options.dest);
