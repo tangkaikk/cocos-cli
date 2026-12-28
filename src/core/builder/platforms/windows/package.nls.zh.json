@@ -1,0 +1,23 @@
+{
+    "windows.title": "Windows",
+    "windows.default_sdk_version": "默认 SDK 版本: ",
+    "windows.options.render_back_end": "渲染后端",
+    "windows.options.targetPlatform": "生成平台",
+    "windows.options.executable_name": "可执行文件名",
+    "windows.options.refresh": "重新查询",
+    "windows.options.cmakeGenerators": "CMake Generator",
+    "windows.options.JobSystem": "Job System",
+    "windows.options.none": "None",
+    "windows.encrypt.title": "加密 JS",
+    "windows.encrypt.encrypt_key": "JS 加密密钥",
+    "windows.encrypt.compress_zip": "Zip 压缩",
+    "windows.encrypt.disable_tips": "Debug 模式下, JS 加密不生效",
+    "windows.tips.at_least_one": "请至少选择一项",
+    "windows.tips.loading": "加载中...",
+    "windows.tips.not_empty": "不能为空!",
+    "windows.tips.visualStudioEmpty": "未找到可用的 Visual Studio 生成器, 请安装 Visual Studio 或检查 CMake 环境。",
+    "windows.tips.JobSystemTaskFlow": "TaskFlow 需要 C++17 支持",
+    "windows.tips.JobSystemOther": "将使用 C++17(默认 C++14)支持编译",
+    "windows.make.label": "生成",
+    "windows.run.label": "运行"
+}

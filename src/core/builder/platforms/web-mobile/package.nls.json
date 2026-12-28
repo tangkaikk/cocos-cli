@@ -1,0 +1,21 @@
+{
+    "web-mobile.title": "Web Mobile",
+    "web-mobile.options.web_debugger": "VConsole",
+    "web-mobile.options.preview_url": "Preview URL",
+    "web-mobile.options.preview_qrcode": "Preview QRCode",
+    "web-mobile.options.orientation": "Orientation",
+    "web-mobile.options.landscape": "Landscape",
+    "web-mobile.options.portrait": "Portrait",
+    "web-mobile.options.auto": "Auto",
+    "web-mobile.options.async_functions": "Async Functions",
+    "web-mobile.options.async_functions_tips": "Whether the polyfills for async functions need to be included",
+    "web-mobile.options.core_js": "core-js/core-js",
+    "web-mobile.options.core_js_tips": "If enabled, core-js polyfills are included. The default options of core-js-builder will be used to build the core-js. / 开启后将包含 core-js polyfills。",
+    "web-mobile.tips.overwriteTemplate": "Do you want to overwrite the source file {file} ?",
+    "web-mobile.tips.overwrite": "Overwrite",
+    "web-mobile.tips.cancel": "Cancel",
+    "web-mobile.tips.webgpu": "Use WEBGPU as a rendering backend.",
+    "web-mobile.tips.web_debugger": "Similar to devtools mini version, used to help debug.",
+    "web-mobile.tips.webGPUServer": "You can't use local HTTP server to preview on your phone when WebGPU is enabled, please try to build your own HTTPS server to access it. Refer to Environment:",
+    "web-mobile.run.label": "Run"
+}

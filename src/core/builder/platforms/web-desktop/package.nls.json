@@ -1,0 +1,15 @@
+{
+    "web-desktop.title": "Web Desktop",
+    "web-desktop.options.resolution": "Preview Resolution",
+    "web-desktop.options.preview_url": "Preview URL",
+    "web-desktop.options.async_functions": "Async Functions",
+    "web-desktop.options.async_functions_tips": "Whether the polyfills for async functions need to be included",
+    "web-desktop.options.design_width": "Design Width",
+    "web-desktop.options.design_height": "Design Height",
+    "web-desktop.tips.overwriteTemplate": "Do you want to overwrite the source file {file} ?",
+    "web-desktop.tips.overwrite": "Overwrite",
+    "web-desktop.tips.cancel": "Cancel",
+    "web-desktop.tips.webgpu": "Use WEBGPU as a rendering backend.",
+    "web-desktop.tips.resolution": "Game view resolution",
+    "web-desktop.run.label": "Run"
+}

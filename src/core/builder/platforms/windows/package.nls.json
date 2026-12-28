@@ -1,0 +1,23 @@
+{
+    "windows.title": "Windows",
+    "windows.default_sdk_version": "Default SDK version: ",
+    "windows.options.render_back_end": "Render BackEnd",
+    "windows.options.targetPlatform": "Target Platform",
+    "windows.options.executable_name": "Executable Name",
+    "windows.options.refresh": "Query Again",
+    "windows.options.cmakeGenerators": "CMake Generator",
+    "windows.options.JobSystem": "Job System",
+    "windows.options.none": "None",
+    "windows.encrypt.title": "Encrypt JS",
+    "windows.encrypt.encrypt_key": "JS Encryption Key",
+    "windows.encrypt.compress_zip": "Zip Compress",
+    "windows.encrypt.disable_tips": "In debug mode, the Encrypt JS is invalid",
+    "windows.tips.at_least_one": "Please Choose At Least One",
+    "windows.tips.loading": "Loading...",
+    "windows.tips.not_empty": "Can not be empty!",
+    "windows.tips.visualStudioEmpty": "No available Visual Studio generator found. Please install Visual Studio or check the CMake environment.",
+    "windows.tips.JobSystemTaskFlow": "TaskFlow will use C++17 to support compile",
+    "windows.tips.JobSystemOther": "Will use C++17(default C++14) to support compile",
+    "windows.make.label": "Make",
+    "windows.run.label": "Run"
+}

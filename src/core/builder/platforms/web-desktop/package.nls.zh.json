@@ -1,0 +1,15 @@
+{
+    "web-desktop.title": "Web 桌面端",
+    "web-desktop.options.resolution": "预览分辨率",
+    "web-desktop.options.preview_url": "预览地址",
+    "web-desktop.options.async_functions": "异步函数",
+    "web-desktop.options.async_functions_tips": "是否需要包含异步函数 polyfills",
+    "web-desktop.options.design_width": "设计宽度",
+    "web-desktop.options.design_height": "设计高度",
+    "web-desktop.tips.overwriteTemplate": "模板文件已存在，是否替换源文件 {file} ？",
+    "web-desktop.tips.overwrite": "替换",
+    "web-desktop.tips.cancel": "取消",
+    "web-desktop.tips.webgpu": "是否使用 WEBGPU 渲染后端",
+    "web-desktop.tips.resolution": "游戏视图分辨率",
+    "web-desktop.run.label": "运行"
+}

@@ -1,0 +1,21 @@
+{
+    "web-mobile.title": "Web 手机端",
+    "web-mobile.options.web_debugger": "VConsole",
+    "web-mobile.options.preview_url": "预览地址",
+    "web-mobile.options.preview_qrcode": "预览二维码",
+    "web-mobile.options.orientation": "设备方向",
+    "web-mobile.options.landscape": "横屏",
+    "web-mobile.options.portrait": "竖屏",
+    "web-mobile.options.auto": "自动",
+    "web-mobile.options.async_functions": "异步函数",
+    "web-mobile.options.async_functions_tips": "是否需要包含异步函数 polyfills",
+    "web-mobile.options.core_js": "core-js/core-js",
+    "web-mobile.options.core_js_tips": "开启后将包含 core-js polyfills。将使用 core-js-builder 的默认选项来生成 core-js。",
+    "web-mobile.tips.overwriteTemplate": "模板文件已存在，是否替换源文件 {file} ？",
+    "web-mobile.tips.overwrite": "替换",
+    "web-mobile.tips.cancel": "取消",
+    "web-mobile.tips.webgpu": "是否使用 WEBGPU 渲染后端",
+    "web-mobile.tips.web_debugger": " 类似 DevTools 的迷你版，用于辅助手机端调试",
+    "web-mobile.tips.webGPUServer": "启用 WebGPU 时无法使用本地 HTTP 服务器在手机上预览，请尝试自行搭建 HTTPS 服务器来访问。参考环境：",
+    "web-mobile.run.label": "运行"
+}
