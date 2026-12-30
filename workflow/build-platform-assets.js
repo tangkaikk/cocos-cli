@@ -5,7 +5,7 @@ const fse = require('fs-extra');
 const srcPlatformsDir = path.join(__dirname, '..', 'src', 'core', 'builder', 'platforms');
 const distPlatformsDir = path.join(__dirname, '..', 'dist', 'core', 'builder', 'platforms');
 const assetNames = ['package.json', 'static', 'dist'];
-const retiredViewPlatforms = new Set(['huawei-agc', 'ios', 'mac', 'ohos', 'web-mobile', 'windows']);
+const retiredViewPlatforms = new Set(['huawei-agc', 'ios', 'mac', 'ohos', 'windows']);
 
 if (!fs.existsSync(srcPlatformsDir)) {
     process.exit(0);

@@ -7734,6 +7734,7 @@ export declare interface TypedEventEmitter<T extends { [event: string]: (...args
 export declare function updatePlatformDisplayNames(names: Record<string, string>): Promise<void>;
 declare function updatePlatformDisplayNames_2(names: Record<string, string>): void;
 export declare function upload(platform: Platform, dest: string, accessToken?: string): Promise<IBuildResultData>;
+export declare type UploadEnv = 'dev' | 'fat' | 'prod';
 export declare type Url = string;
 export declare interface UserCompressConfig {
     customConfigs: Record<string, ICustomConfig>;
@@ -7917,6 +7918,15 @@ export declare interface webDesktopOptions {
 }
 export declare type WebMobileBuildOptions = IBuildTaskOption<'web-mobile'>;
 export declare interface webMobileOptions {
+    appid?: string;
+    versionName?: string;
+    uploadEnv?: UploadEnv;
+    accessToken?: string;
+    codeVersion?: string | number | null;
+    bridgeLink?: string;
+    bridgeBuildToken?: string;
+    entryPath?: string;
+    encryptKey?: string;
     useWebGPU: boolean;
     orientation: IOrientation_2;
     embedWebDebugger: boolean;
