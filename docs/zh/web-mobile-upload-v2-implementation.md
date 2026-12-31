@@ -39,7 +39,7 @@ API 地址同样遵循 SUDV2：`options.uploadBaseUrl` → `OPENPAAS_UPLOAD_BASE
 
 COS 使用签名返回的 HTTPS URL 执行 PUT，不携带 Pink 登录令牌或 `x-sud-encrypt-request`。`Content-MD5`、`Content-Type` 等签名头使用服务端返回值，不以本地摘要覆盖；数值头按 SUDV2 转为字符串。流式上传需要的 `Content-Length` 按实际字节范围补充；若签名已给出该头，则验证长度一致并避免大小写重复。
 
-默认请求链参考 SUDV2 的实现：`api` → `postJsonEnvelope` → `requestOpenPaasApi` → `fetch`。`postJsonEnvelope` 负责 JSON 序列化和 Content-Type；`requestOpenPaasApi` 负责鉴权头、拒绝重定向、HTTP 状态、JSON 解析和 `ret_code` 检查；`api` 返回业务 `data`。`transport.request` 仅是连接默认实现的兼容包装，普通请求不需要宿主另外实现它。
+默认请求统一使用 `requestOpenPaasApi`：`api` → `transport.request`（兼容包装）→ `requestOpenPaasApi` → `fetch`。`requestOpenPaasApi` 直接接收业务对象，统一负责 JSON 序列化、Content-Type、鉴权头、拒绝重定向、HTTP 状态、JSON 解析和 `ret_code` 检查；`api` 返回业务 `data`。不再保留 `postJsonEnvelope` 中间层，普通请求不需要宿主另外实现 transport。
 
 HTTP 错误保留状态码和 `Retry-After`，业务错误保留 `ret_code` 及恢复需要的 `data`，不把响应正文直接写入异常日志。与 SP 不同，Web V2 首签结果不明时不能重放，因此不复制 SUDV2 的通用 POST 自动重试；重试由上传状态机按端点和当前状态决定。
 

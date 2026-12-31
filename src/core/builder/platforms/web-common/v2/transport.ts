@@ -59,20 +59,20 @@ function readEnvelope(response: unknown): OpenPaasResponse {
     return { ret_code: 0, ret_msg: envelope.ret_msg, data: object(envelope.data) };
 }
 
-/** Same request/envelope boundary as cocos-pal-sudv2's requestOpenPaasApi.
+/** Unified JSON request/envelope boundary, following cocos-pal-sudv2's requestOpenPaasApi.
  * Retry decisions belong to the Web upload state machine, not this HTTP helper.
  */
 export async function requestOpenPaasApi(baseUrl: string, accessToken: string, apiPath: string,
-    body: string, signal: AbortSignal, headers: Record<string, string> = {}): Promise<OpenPaasResponse> {
+    body: unknown, signal: AbortSignal): Promise<OpenPaasResponse> {
     signal.throwIfAborted();
     const response = await fetch(`${baseUrl}${apiPath}`, {
         method: 'POST',
         headers: {
             'x-sud-at': accessToken,
             'x-sud-encrypt-request': 'true',
-            ...headers,
+            'Content-Type': 'application/json',
         },
-        body, signal, redirect: 'manual',
+        body: JSON.stringify(body), signal, redirect: 'manual',
     });
     signal.throwIfAborted();
     if (response.type === 'opaqueredirect' || (response.status >= 300 && response.status < 400)) {
@@ -84,12 +84,6 @@ export async function requestOpenPaasApi(baseUrl: string, accessToken: string, a
     catch { throw new Error('Invalid Web V2 JSON response'); }
     signal.throwIfAborted();
     return readEnvelope(envelope);
-}
-
-function postJsonEnvelope(options: TransportOptions, path: string, body: unknown, signal: AbortSignal) {
-    return requestOpenPaasApi(options.baseUrl, options.accessToken, path, JSON.stringify(body), signal, {
-        'Content-Type': 'application/json',
-    });
 }
 
 export function createTransport(options: TransportOptions): PinkTransport {
@@ -104,7 +98,7 @@ export function createTransport(options: TransportOptions): PinkTransport {
     return {
         // Conservative fallback: resume after token rotation requires an identity-aware adapter.
         identity: createHash('sha256').update(options.accessToken).digest('hex'),
-        request: (path, body, signal) => postJsonEnvelope(options, path, body, signal),
+        request: (path, body, signal) => requestOpenPaasApi(options.baseUrl, options.accessToken, path, body, signal),
     };
 }
 
