@@ -7,7 +7,7 @@ const { createDecipheriv, createHash } = require('node:crypto');
 require('ts-node').register({ transpileOnly: true });
 const { prepare, parseContext, recordDir, save } = require('../../src/core/builder/platforms/web-common/v2/material.ts');
 const { uploadPrepared } = require('../../src/core/builder/platforms/web-common/v2/upload.ts');
-const { createTransport, setPinkTransportFactory, decimalId, ProtocolError } = require('../../src/core/builder/platforms/web-common/v2/transport.ts');
+const { api, createTransport, setPinkTransportFactory, decimalId, ProtocolError, UploadHttpError } = require('../../src/core/builder/platforms/web-common/v2/transport.ts');
 const { crc_64_xz } = require('js-crc/models');
 const JsZip = require('jszip');
 const binding = { identity: 'account-1', baseUrl: 'https://pink.example', gameId: '9007199254740993', version: '1.0', token: 'ab'.repeat(32), entryPath: 'index.html' };
@@ -198,7 +198,7 @@ test('transport adapter is required for enforced encryption; plain transport nev
         assert.equal(init.headers['Content-Type'], 'application/json');
         assert.equal(init.headers['x-sud-encrypt-request'], 'true'); return { status: 428, ok: false };
     };
-    try { await assert.rejects(createTransport({ baseUrl: binding.baseUrl, accessToken: ' test ' }).request('/context', {}, new AbortController().signal), /handshake/); }
+    try { await assert.rejects(createTransport({ baseUrl: binding.baseUrl, accessToken: ' test ' }).request('/context', {}, new AbortController().signal), error => error instanceof UploadHttpError && error.status === 428); }
     finally { global.fetch = original; }
 });
 
@@ -286,5 +286,35 @@ test('Pink redirect is rejected before parsing response or following Location', 
     try {
         await assert.rejects(createTransport({ baseUrl: binding.baseUrl, accessToken: 'test' }).request('/context', {}, new AbortController().signal), /redirected/);
         assert.equal(calls, 1);
+    } finally { global.fetch = original; }
+});
+
+test('default request uses SUDV2-style JSON POST and checks HTTP then business envelope', async () => {
+    const original = global.fetch;
+    const client = createTransport({ baseUrl: binding.baseUrl, accessToken: 'test' });
+    const controller = new AbortController();
+    let calls = 0;
+    try {
+        global.fetch = async (url, init) => {
+            calls++;
+            assert.equal(url, binding.baseUrl + '/api/game/web/package/v2/direct/context');
+            assert.equal(init.body, JSON.stringify({ game_id: binding.gameId, type: 'web-mobile' }));
+            assert.deepEqual(init.headers, { 'x-sud-at': 'test', 'x-sud-encrypt-request': 'true', 'Content-Type': 'application/json' });
+            return { ok: true, status: 200, json: async () => ({ ret_code: 0, ret_msg: 'ok', data: { code_version: '123' } }) };
+        };
+        assert.deepEqual(await api(client, '/context', { game_id: binding.gameId, type: 'web-mobile' }, controller.signal), { code_version: '123' });
+        assert.equal(calls, 1);
+        for (const statusCode of [400, 401, 428, 429, 503]) {
+            calls = 0;
+            global.fetch = async () => { calls++; return { ok: false, status: statusCode, headers: new Headers({ 'retry-after': '7' }), json: () => assert.fail('HTTP errors must precede JSON parsing') }; };
+            await assert.rejects(api(client, '/context', {}, controller.signal), e => e instanceof UploadHttpError && e.status === statusCode && e.data.retry_after_ms === 7000);
+            assert.equal(calls, 1);
+        }
+        global.fetch = async () => ({ ok: true, status: 200, json: async () => ({ ret_code: 48012, ret_msg: 'sensitive server detail', data: { retry_after_ms: 8000 } }) });
+        await assert.rejects(client.request('/context', {}, controller.signal), e => e instanceof ProtocolError && e.code === 48012 && e.data.retry_after_ms === 8000 && !e.message.includes('sensitive'));
+        global.fetch = async () => ({ ok: true, status: 200, json: async () => ({ data: {} }) });
+        await assert.rejects(client.request('/context', {}, controller.signal), /ret_code/);
+        global.fetch = async () => ({ ok: true, status: 200, json: async () => { throw new SyntaxError('sensitive response'); } });
+        await assert.rejects(client.request('/context', {}, controller.signal), /Invalid Web V2 JSON/);
     } finally { global.fetch = original; }
 });

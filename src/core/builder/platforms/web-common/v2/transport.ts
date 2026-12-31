@@ -28,11 +28,68 @@ export class ProtocolError extends Error {
     }
 }
 
+export class UploadHttpError extends ProtocolError {
+    constructor(public readonly status: number, public readonly retryAfter: string | null) {
+        const seconds = retryAfter && /^\d+(\.\d+)?$/.test(retryAfter) ? Number(retryAfter) * 1000 : NaN;
+        const ms = Number.isFinite(seconds) ? seconds : retryAfter ? Date.parse(retryAfter) - Date.now() : NaN;
+        super(status, Number.isFinite(ms) ? { retry_after_ms: Math.max(0, ms) } : {});
+        this.message = `Web V2 request failed: HTTP ${status}`;
+    }
+}
+
 export function object(value: unknown): Record<string, any> {
     if (!value || typeof value !== 'object' || Array.isArray(value)) {
         throw new Error('Invalid Web V2 response');
     }
     return value as Record<string, any>;
+}
+
+interface OpenPaasResponse {
+    ret_code: number;
+    ret_msg?: string;
+    data: Record<string, any>;
+}
+
+function readEnvelope(response: unknown): OpenPaasResponse {
+    const envelope = object(response);
+    if (typeof envelope.ret_code !== 'number') throw new Error('Missing Web V2 ret_code');
+    if (envelope.ret_code !== 0) {
+        throw new ProtocolError(envelope.ret_code, envelope.data ? object(envelope.data) : {});
+    }
+    return { ret_code: 0, ret_msg: envelope.ret_msg, data: object(envelope.data) };
+}
+
+/** Same request/envelope boundary as cocos-pal-sudv2's requestOpenPaasApi.
+ * Retry decisions belong to the Web upload state machine, not this HTTP helper.
+ */
+export async function requestOpenPaasApi(baseUrl: string, accessToken: string, apiPath: string,
+    body: string, signal: AbortSignal, headers: Record<string, string> = {}): Promise<OpenPaasResponse> {
+    signal.throwIfAborted();
+    const response = await fetch(`${baseUrl}${apiPath}`, {
+        method: 'POST',
+        headers: {
+            'x-sud-at': accessToken,
+            'x-sud-encrypt-request': 'true',
+            ...headers,
+        },
+        body, signal, redirect: 'manual',
+    });
+    signal.throwIfAborted();
+    if (response.type === 'opaqueredirect' || (response.status >= 300 && response.status < 400)) {
+        throw new Error('Pink request was redirected; access token was not forwarded');
+    }
+    if (!response.ok) throw new UploadHttpError(response.status, response.headers?.get('retry-after') || null);
+    let envelope: unknown;
+    try { envelope = await response.json(); }
+    catch { throw new Error('Invalid Web V2 JSON response'); }
+    signal.throwIfAborted();
+    return readEnvelope(envelope);
+}
+
+function postJsonEnvelope(options: TransportOptions, path: string, body: unknown, signal: AbortSignal) {
+    return requestOpenPaasApi(options.baseUrl, options.accessToken, path, JSON.stringify(body), signal, {
+        'Content-Type': 'application/json',
+    });
 }
 
 export function createTransport(options: TransportOptions): PinkTransport {
@@ -47,26 +104,7 @@ export function createTransport(options: TransportOptions): PinkTransport {
     return {
         // Conservative fallback: resume after token rotation requires an identity-aware adapter.
         identity: createHash('sha256').update(options.accessToken).digest('hex'),
-        async request(path, body, signal) {
-            const response = await fetch(options.baseUrl.replace(/\/$/, '') + path, {
-                method: 'POST', redirect: 'manual', signal,
-                headers: {
-                    'Content-Type': 'application/json',
-                    'x-sud-at': options.accessToken,
-                    // Match SUDV2 compatibility headers; this is not a session handshake.
-                    'x-sud-encrypt-request': 'true',
-                },
-                body: JSON.stringify(body),
-            });
-            if (response.type === 'opaqueredirect' || (response.status >= 300 && response.status < 400)) {
-                throw new Error('Pink request was redirected; access token was not forwarded');
-            }
-            if (response.status === 400 || response.status === 428) {
-                throw new Error(`Pink HTTP ${response.status}: check session encryption/handshake; no plaintext fallback`);
-            }
-            if (!response.ok) throw new ProtocolError(response.status);
-            return response.json();
-        },
+        request: (path, body, signal) => postJsonEnvelope(options, path, body, signal),
     };
 }
 
@@ -80,15 +118,11 @@ export async function api(transport: PinkTransport, path: string, body: unknown,
         signal.throwIfAborted();
         if (error instanceof ProtocolError) throw error;
         // Transport exceptions may contain full URLs, request headers or decrypted bodies.
-        throw new Error('Web V2 request failed; check connection and Pink session handshake (HTTP 400/428). No automatic replay.');
+        throw new Error('Web V2 request failed; check connection or the configured transport. No automatic request replay.');
     }
-    const envelope = object(response);
     signal.throwIfAborted();
-    if (envelope.ret_code !== 0) {
-        if (typeof envelope.ret_code !== 'number') throw new Error('Missing Web V2 ret_code');
-        throw new ProtocolError(envelope.ret_code, envelope.data ? object(envelope.data) : {});
-    }
-    return object(envelope.data);
+    // Also validate envelopes returned by an optional host adapter.
+    return readEnvelope(response).data;
 }
 
 export function decimalId(value: unknown): string {

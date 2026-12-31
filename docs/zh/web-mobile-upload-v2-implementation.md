@@ -39,6 +39,10 @@ API 地址同样遵循 SUDV2：`options.uploadBaseUrl` → `OPENPAAS_UPLOAD_BASE
 
 COS 使用签名返回的 HTTPS URL 执行 PUT，不携带 Pink 登录令牌或 `x-sud-encrypt-request`。`Content-MD5`、`Content-Type` 等签名头使用服务端返回值，不以本地摘要覆盖；数值头按 SUDV2 转为字符串。流式上传需要的 `Content-Length` 按实际字节范围补充；若签名已给出该头，则验证长度一致并避免大小写重复。
 
+默认请求链参考 SUDV2 的实现：`api` → `postJsonEnvelope` → `requestOpenPaasApi` → `fetch`。`postJsonEnvelope` 负责 JSON 序列化和 Content-Type；`requestOpenPaasApi` 负责鉴权头、拒绝重定向、HTTP 状态、JSON 解析和 `ret_code` 检查；`api` 返回业务 `data`。`transport.request` 仅是连接默认实现的兼容包装，普通请求不需要宿主另外实现它。
+
+HTTP 错误保留状态码和 `Retry-After`，业务错误保留 `ret_code` 及恢复需要的 `data`，不把响应正文直接写入异常日志。与 SP 不同，Web V2 首签结果不明时不能重放，因此不复制 SUDV2 的通用 POST 自动重试；重试由上传状态机按端点和当前状态决定。
+
 需要会话加密的环境设置 `requireSessionEncryption: true`，并在**实际执行 builder hooks 的进程**调用 `await builder.setWebUploadTransport(factory)`。factory 接收 `{ baseUrl, accessToken, requireEncryption }`，返回：
 
 ```ts
@@ -50,7 +54,7 @@ interface PinkTransport {
 
 `identity` 必须来自宿主已认证账号，且跨令牌刷新保持稳定。`request` 负责现有 Pink 会话握手、`x-sud-key-id` / `x-sud-device-id`、请求封装和响应解封，返回解封后的 `{ ret_code, ret_msg, data }`。必须遵守取消信号，不得自行重放 `/context`、`/upload-url` 或 `/complete`。接口未提供握手及报文加密的完整实现，本仓库不猜测这些算法。
 
-未注册加密适配器且要求会话加密时直接报错；普通 transport 收到 HTTP 400/428 提示检查握手，不降级重试。`x-sud-encrypt-request: true` 不等于完成会话握手。包 `secret` 只用于包加密。
+未注册加密适配器且要求会话加密时直接报错。普通请求收到 HTTP 400/428 时保留对应 HTTP 错误，不把所有 400 归因为握手问题，不自动降级或重放；需要会话恢复时由宿主通信实现处理。`x-sud-encrypt-request: true` 不等于完成会话握手。包 `secret` 只用于包加密。
 
 默认 transport 用令牌指纹作保守身份隔离，不持久化令牌。它不能证明刷新后的令牌属于同一账号，因此令牌变化后拒绝恢复；需要跨刷新恢复的宿主应提供上述稳定账号适配器。构建自动接续的上传阶段通过内存传递 transport，生命周期结束即释放。
 
@@ -71,6 +75,8 @@ interface PinkTransport {
 自动测试入口：`node --test workflow/test/web-upload-v2.test.cjs workflow/test/web-mobile-restore.test.cjs`。覆盖 ZIP 阈值、加密布局、CRC64、整包/分片、缺片补签、回执丢失、首签重放防护、账号绑定、截止时间、取消与构建阶段 transport 交接。
 
 初版验证结果：18 项专项测试及 `npm run build` 通过（13 项声明测试，更新 1 项 builder 声明快照）。请求头与 SUDV2 对齐后，专项测试增加到 20 项，并重新执行 TypeScript 编译和声明生成/快照校验。新增公开 transport API 和 `uploadBaseUrl` 的类型快照随代码提交。
+
+请求函数结构进一步与 SUDV2 对齐后，21 项专项测试通过，新增 HTTP/业务错误分层、Retry-After、JSON 格式及请求不自动重放的覆盖；TypeScript 编译通过。
 
 仍需真实环境验证：Pink 握手适配器、COS 签名头与 CRC64 对账、九态自动登记及 PinK UI 的状态呈现。测试不向真实服务端创建/登记游戏包。
 
