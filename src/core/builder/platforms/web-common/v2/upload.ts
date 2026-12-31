@@ -24,19 +24,27 @@ function credential(raw: unknown): Credential {
     const url = new URL(value.upload_url);
     if (url.protocol !== 'https:' || url.username || url.password) throw new Error('Invalid COS HTTPS URL');
     deadline(value.url_expires_at);
-    const headers = object(value.upload_headers);
-    for (const [name, val] of Object.entries(headers)) {
-        if (typeof val !== 'string' || /^x-sud-|^cookie$|^proxy-/i.test(name)) throw new Error('Invalid COS signed headers');
+    const headers: Record<string, string> = {};
+    for (const [name, val] of Object.entries(object(value.upload_headers))) {
+        if ((typeof val !== 'string' && !(typeof val === 'number' && Number.isFinite(val)))
+            || /^x-sud-|^cookie$|^proxy-/i.test(name)) throw new Error('Invalid COS signed headers');
+        headers[name] = String(val);
     }
     return { upload_url: value.upload_url, upload_headers: headers, url_expires_at: value.url_expires_at };
 }
 
 async function put(path: string, start: number, end: number, signed: Credential, signal: AbortSignal): Promise<void> {
+    const headers = { ...signed.upload_headers };
+    const lengthHeader = Object.keys(headers).filter(name => name.toLowerCase() === 'content-length');
+    if (lengthHeader.length > 1 || (lengthHeader.length === 1 && headers[lengthHeader[0]] !== String(end - start + 1))) {
+        throw new Error('Signed Content-Length does not match upload byte range');
+    }
+    if (!lengthHeader.length) headers['Content-Length'] = String(end - start + 1);
     const stream = createReadStream(path, { start, end, signal });
     try {
         const response = await fetch(signed.upload_url, {
             method: 'PUT', redirect: 'error', signal: AbortSignal.any([signal, AbortSignal.timeout(120000)]),
-            headers: { ...signed.upload_headers, 'Content-Length': String(end - start + 1) },
+            headers,
             body: stream as unknown as BodyInit, duplex: 'half',
         } as RequestInit);
         await response.body?.cancel();

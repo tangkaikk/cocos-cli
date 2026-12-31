@@ -26,7 +26,18 @@
 
 ### 请求方式与通信适配器
 
-V2 六个接口都是 `POST` JSON，公共前缀 `/api/game/web/package/v2/direct`。默认 transport 使用 `Content-Type: application/json` 和 `x-sud-at`，禁用重定向和隐式请求重放。COS 使用签名返回的 HTTPS URL 执行 PUT，不携带 Pink 登录令牌。
+V2 六个接口都是 `POST` JSON，公共前缀 `/api/game/web/package/v2/direct`。默认 transport 参考 `cocos-pal-sudv2` 使用以下请求头，手动拒绝重定向，不隐式重放请求：
+
+| 请求头 | 取值规则 |
+| --- | --- |
+| `Content-Type` | 固定 `application/json` |
+| `x-sud-at` | `options.accessToken` → `OPENPAAS_ACCESS_TOKEN` → `SUD_ACCESS_TOKEN`，选择后转字符串并 trim；缺失报错 |
+| `x-sud-encrypt-request` | 固定字符串 `'true'`，与 SUDV2 兼容；不代表已执行会话握手 |
+| `x-sud-key-id` / `x-sud-device-id` | 默认 transport 不伪造，由注册的 Pink 会话适配器负责 |
+
+API 地址同样遵循 SUDV2：`options.uploadBaseUrl` → `OPENPAAS_UPLOAD_BASE_URL`；没有有效自定义地址时按 `options.uploadEnv` → `OPENPAAS_UPLOAD_ENV` → `SUD_UPLOAD_ENV` → `prod` 选择 dev/fat/prod 地址。自定义地址 trim 并移除尾部斜杠，同时保留 Web V2 的 HTTPS 校验。
+
+COS 使用签名返回的 HTTPS URL 执行 PUT，不携带 Pink 登录令牌或 `x-sud-encrypt-request`。`Content-MD5`、`Content-Type` 等签名头使用服务端返回值，不以本地摘要覆盖；数值头按 SUDV2 转为字符串。流式上传需要的 `Content-Length` 按实际字节范围补充；若签名已给出该头，则验证长度一致并避免大小写重复。
 
 需要会话加密的环境设置 `requireSessionEncryption: true`，并在**实际执行 builder hooks 的进程**调用 `await builder.setWebUploadTransport(factory)`。factory 接收 `{ baseUrl, accessToken, requireEncryption }`，返回：
 
@@ -59,7 +70,7 @@ interface PinkTransport {
 
 自动测试入口：`node --test workflow/test/web-upload-v2.test.cjs workflow/test/web-mobile-restore.test.cjs`。覆盖 ZIP 阈值、加密布局、CRC64、整包/分片、缺片补签、回执丢失、首签重放防护、账号绑定、截止时间、取消与构建阶段 transport 交接。
 
-本版验证结果：18 项专项测试通过；`npm run build` 通过（13 项声明测试，更新 1 项 builder 声明快照）；最终修改另经 `npx tsc -b --pretty false` 校验。新增公开 transport API 的类型快照随代码提交。
+初版验证结果：18 项专项测试及 `npm run build` 通过（13 项声明测试，更新 1 项 builder 声明快照）。请求头与 SUDV2 对齐后，专项测试增加到 20 项，并重新执行 TypeScript 编译和声明生成/快照校验。新增公开 transport API 和 `uploadBaseUrl` 的类型快照随代码提交。
 
 仍需真实环境验证：Pink 握手适配器、COS 签名头与 CRC64 对账、九态自动登记及 PinK UI 的状态呈现。测试不向真实服务端创建/登记游戏包。
 

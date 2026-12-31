@@ -30,7 +30,10 @@ async function fixture(t, multipart = false) {
     return { source, base, record, dir: recordDir(base, record.buildId), config };
 }
 function signature(record, expires = 50000, selected) {
-    const credential = n => ({ upload_url: `https://cos.example/part-${n}?signature=private`, upload_headers: { 'Content-Type': 'application/octet-stream' }, url_expires_at: iso(expires) });
+    const credential = n => ({ upload_url: `https://cos.example/part-${n}?signature=private`, upload_headers: {
+        'Content-Type': 'application/octet-stream',
+        'Content-MD5': Buffer.from(n ? record.request.file.parts[n - 1].md5 : record.request.file.checksum.value, 'hex').toString('base64'),
+    }, url_expires_at: iso(expires) });
     return { upload_package_id: '123', mode: record.request.mode, upload_deadline: iso(60000), confirm_deadline: iso(120000),
         ...(record.request.mode === 'presigned_put' ? credential(0) : { chunk_size: record.chunkSize, part_count: record.request.file.parts.length,
             part_urls: (selected || record.request.file.parts.map(p => p.part_number)).map(n => ({ part_number: n, ...credential(n) })) }) };
@@ -191,10 +194,11 @@ test('transport adapter is required for enforced encryption; plain transport nev
     finally { setPinkTransportFactory(); }
     const original = global.fetch;
     global.fetch = async (_url, init) => {
-        assert.equal(init.method, 'POST'); assert.equal(init.redirect, 'error'); assert.equal(init.headers['x-sud-at'], 'test');
-        assert(!('x-sud-encrypt-request' in init.headers)); return { status: 428, ok: false };
+        assert.equal(init.method, 'POST'); assert.equal(init.redirect, 'manual'); assert.equal(init.headers['x-sud-at'], 'test');
+        assert.equal(init.headers['Content-Type'], 'application/json');
+        assert.equal(init.headers['x-sud-encrypt-request'], 'true'); return { status: 428, ok: false };
     };
-    try { await assert.rejects(createTransport({ baseUrl: binding.baseUrl, accessToken: 'test' }).request('/context', {}, new AbortController().signal), /handshake/); }
+    try { await assert.rejects(createTransport({ baseUrl: binding.baseUrl, accessToken: ' test ' }).request('/context', {}, new AbortController().signal), /handshake/); }
     finally { global.fetch = original; }
 });
 
@@ -228,13 +232,24 @@ test('real PUT stream sends exact encrypted byte ranges and only signed headers'
         const received = Buffer.concat(chunks);
         assert.equal(init.method, 'PUT'); assert.equal(init.redirect, 'error');
         assert.equal(init.headers['x-sud-at'], undefined);
-        assert.equal(Number(init.headers['Content-Length']), received.length);
+        assert.equal(init.headers['x-sud-encrypt-request'], undefined);
+        const lengthKeys = Object.keys(init.headers).filter(k => k.toLowerCase() === 'content-length');
+        assert.equal(lengthKeys.length, 1);
+        assert.equal(init.headers[lengthKeys[0]], String(received.length));
         assert.equal(createHash('md5').update(received).digest('hex'), f.record.request.file.parts[n - 1].md5);
+        assert.equal(init.headers['Content-MD5'], createHash('md5').update(received).digest('base64'));
         assert.deepEqual(received, bytes.subarray((n - 1) * f.record.chunkSize, n * f.record.chunkSize));
         uploaded.add(n); return { ok: true, body: { cancel: async () => {} } };
     };
     const tr = transport(p => {
-        if (p === '/upload-url') return signature(f.record);
+        if (p === '/upload-url') {
+            const signed = signature(f.record);
+            for (const part of signed.part_urls) {
+                part.upload_headers['content-length'] = Math.min(f.record.chunkSize,
+                    f.record.request.file.file_size - (part.part_number - 1) * f.record.chunkSize);
+            }
+            return signed;
+        }
         if (p === '/status') return status(done ? 'SUCCEEDED' : 'WAIT_UPLOAD');
         if (p === '/part/progress') return { upload_package_id: '123', state: 1, part_count: f.record.request.file.parts.length,
             missing_parts: f.record.request.file.parts.map(p => p.part_number).filter(n => !uploaded.has(n)),
@@ -258,4 +273,18 @@ test('exclusive lock and accepted-state regression prevent additional uploads', 
     Object.assign(f.record, { uploadId: '123', state: 'PROCESSING' }); await save(f.dir, f.record);
     await assert.rejects(uploadPrepared(f.base, f.record.buildId, tr, binding, new AbortController().signal, deps), /regressed/);
     assert.equal(calls, 1);
+});
+
+test('Pink redirect is rejected before parsing response or following Location', async () => {
+    const original = global.fetch;
+    let calls = 0;
+    global.fetch = async (_url, init) => {
+        calls++;
+        assert.equal(init.redirect, 'manual');
+        return { status: 302, ok: false, json: () => assert.fail('redirect body must not be parsed') };
+    };
+    try {
+        await assert.rejects(createTransport({ baseUrl: binding.baseUrl, accessToken: 'test' }).request('/context', {}, new AbortController().signal), /redirected/);
+        assert.equal(calls, 1);
+    } finally { global.fetch = original; }
 });

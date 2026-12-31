@@ -12,11 +12,24 @@ const handoffs = new Map<string, { owner: object; transport: PinkTransport; base
 const endpoints = { dev: 'https://dev-agent-api.s00.tech', fat: 'https://fat-agent-api.s00.tech', prod: 'https://cn-000-agent-api.s01.tech' };
 const cacheRoot = () => join(builderConfig.projectTempDir, 'web-upload-v2');
 
+/** Keep token/environment precedence aligned with cocos-pal-sudv2/common.ts. */
+export function resolveAccessToken(options: IOptions): string {
+    return String(options.accessToken || process.env.OPENPAAS_ACCESS_TOKEN || process.env.SUD_ACCESS_TOKEN || '').trim();
+}
+
+export function resolveUploadBaseUrl(options: IOptions): string {
+    const custom = String(options.uploadBaseUrl || process.env.OPENPAAS_UPLOAD_BASE_URL || '').trim();
+    if (custom) return custom.replace(/\/$/, '');
+    const valid = (value: unknown): value is keyof typeof endpoints => value === 'dev' || value === 'fat' || value === 'prod';
+    const env = [options.uploadEnv, process.env.OPENPAAS_UPLOAD_ENV, process.env.SUD_UPLOAD_ENV].find(valid) || 'prod';
+    return endpoints[env];
+}
+
 function runtime(task: Task, options: IOptions): Runtime {
     const existing = runtimes.get(task);
     if (existing) return existing;
-    const baseUrl = (process.env.OPENPAAS_UPLOAD_BASE_URL || endpoints[options.uploadEnv || 'prod']).replace(/\/$/, '');
-    const accessToken = options.accessToken || process.env.OPENPAAS_ACCESS_TOKEN || process.env.SUD_ACCESS_TOKEN || '';
+    const baseUrl = resolveUploadBaseUrl(options);
+    const accessToken = resolveAccessToken(options);
     delete options.accessToken;
     delete options.encryptKey;
     const handoff = options.uploadBuildId && handoffs.get(options.uploadBuildId);

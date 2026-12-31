@@ -36,6 +36,7 @@ export function object(value: unknown): Record<string, any> {
 }
 
 export function createTransport(options: TransportOptions): PinkTransport {
+    options = { ...options, baseUrl: options.baseUrl.trim().replace(/\/$/, ''), accessToken: options.accessToken.trim() };
     const url = new URL(options.baseUrl);
     if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash) {
         throw new Error('Pink API requires an HTTPS base URL without credentials');
@@ -48,10 +49,18 @@ export function createTransport(options: TransportOptions): PinkTransport {
         identity: createHash('sha256').update(options.accessToken).digest('hex'),
         async request(path, body, signal) {
             const response = await fetch(options.baseUrl.replace(/\/$/, '') + path, {
-                method: 'POST', redirect: 'error', signal,
-                headers: { 'Content-Type': 'application/json', 'x-sud-at': options.accessToken },
+                method: 'POST', redirect: 'manual', signal,
+                headers: {
+                    'Content-Type': 'application/json',
+                    'x-sud-at': options.accessToken,
+                    // Match SUDV2 compatibility headers; this is not a session handshake.
+                    'x-sud-encrypt-request': 'true',
+                },
                 body: JSON.stringify(body),
             });
+            if (response.type === 'opaqueredirect' || (response.status >= 300 && response.status < 400)) {
+                throw new Error('Pink request was redirected; access token was not forwarded');
+            }
             if (response.status === 400 || response.status === 428) {
                 throw new Error(`Pink HTTP ${response.status}: check session encryption/handshake; no plaintext fallback`);
             }

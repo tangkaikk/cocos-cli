@@ -6,7 +6,7 @@ const { test } = require('node:test');
 const ts = require('typescript');
 
 // This branch has no custom editor view. Exercise the actual builder adapter.
-function adapter() {
+function adapter(env = {}) {
     const file = path.resolve(__dirname, '../../src/core/builder/platforms/web-mobile/src/upload-v2.ts');
     const exports = {}, requests = [], uploads = [];
     let key;
@@ -14,7 +14,7 @@ function adapter() {
     vm.runInNewContext(ts.transpileModule(fs.readFileSync(file, 'utf8'), {
         compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS, esModuleInterop: true },
     }).outputText, {
-        exports, Buffer, AbortController, process: { env: {} },
+        exports, Buffer, AbortController, process: { env },
         require(name) {
             if (name.endsWith('builder-config')) return { projectTempDir: 'project-temp' };
             if (name.endsWith('/transport')) return {
@@ -81,4 +81,25 @@ test('cleanup wipes key and restores cancellation handler after failed build', a
     t.break('cancel');
     a.hooks.cleanup(t);
     assert(a.key.every(x => x === 0)); assert.equal(t.break, original);
+});
+
+test('token and API URL resolution follow SUDV2 precedence and trimming', () => {
+    const env = { OPENPAAS_ACCESS_TOKEN: ' openpaas-token ', SUD_ACCESS_TOKEN: ' sud-token ',
+        OPENPAAS_UPLOAD_BASE_URL: ' https://custom.example/ ', OPENPAAS_UPLOAD_ENV: 'fat', SUD_UPLOAD_ENV: 'dev' };
+    const { hooks } = adapter(env);
+    assert.equal(hooks.resolveAccessToken({ accessToken: ' option-token ' }), 'option-token');
+    assert.equal(hooks.resolveAccessToken({}), 'openpaas-token');
+    delete env.OPENPAAS_ACCESS_TOKEN;
+    assert.equal(hooks.resolveAccessToken({}), 'sud-token');
+    delete env.SUD_ACCESS_TOKEN;
+    assert.equal(hooks.resolveAccessToken({}), '');
+    assert.equal(hooks.resolveUploadBaseUrl({ uploadBaseUrl: ' https://option.example/ ' }), 'https://option.example');
+    assert.equal(hooks.resolveUploadBaseUrl({ uploadEnv: 'prod' }), 'https://custom.example');
+    delete env.OPENPAAS_UPLOAD_BASE_URL;
+    assert.equal(hooks.resolveUploadBaseUrl({ uploadEnv: 'prod' }), 'https://cn-000-agent-api.s01.tech');
+    assert.equal(hooks.resolveUploadBaseUrl({ uploadEnv: 'invalid' }), 'https://fat-agent-api.s00.tech');
+    env.OPENPAAS_UPLOAD_ENV = 'invalid';
+    assert.equal(hooks.resolveUploadBaseUrl({}), 'https://dev-agent-api.s00.tech');
+    delete env.SUD_UPLOAD_ENV;
+    assert.equal(hooks.resolveUploadBaseUrl({}), 'https://cn-000-agent-api.s01.tech');
 });

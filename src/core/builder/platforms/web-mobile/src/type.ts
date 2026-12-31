@@ -10,6 +10,7 @@ export interface IOptions {
     appid?: string;
     versionName?: string;
     uploadEnv?: UploadEnv;
+    uploadBaseUrl?: string;
     accessToken?: string;
     codeVersion?: string;
     bridgeLink?: string;

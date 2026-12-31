@@ -82,6 +82,7 @@ const config: IPlatformBuildPluginConfig = {
     options: {
         uploadEnabled: { type: 'boolean', default: false, label: 'i18n:web-mobile.options.upload_enabled' },
         uploadBuildId: { type: 'string', default: '', hidden: true },
+        uploadBaseUrl: { type: 'string', default: '', hidden: true },
         requireSessionEncryption: { type: 'boolean', default: false, hidden: true },
         appid: {
             label: 'i18n:web-mobile.options.app_id',
