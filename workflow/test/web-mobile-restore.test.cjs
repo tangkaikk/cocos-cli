@@ -5,64 +5,80 @@ const vm = require('node:vm');
 const { test } = require('node:test');
 const ts = require('typescript');
 
-function loadHost({ contextData = { context: { game_info: { code_version: '9007199254740993' } } } } = {}) {
-    const source = path.resolve(__dirname, '../../src/core/builder/platforms/web-mobile/src/view/build-config-host.ts');
-    const { outputText } = ts.transpileModule(fs.readFileSync(source, 'utf8'), {
-        compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
-    });
-    const exports = {};
-    const requests = [];
-    let logins = 0;
-    vm.runInNewContext(outputText, {
-        exports, __dirname: path.dirname(source), process: { env: {} }, console,
+// This branch has no custom editor view. Exercise the actual builder adapter.
+function adapter() {
+    const file = path.resolve(__dirname, '../../src/core/builder/platforms/web-mobile/src/upload-v2.ts');
+    const exports = {}, requests = [], uploads = [];
+    let key;
+    const transport = { identity: 'account' };
+    vm.runInNewContext(ts.transpileModule(fs.readFileSync(file, 'utf8'), {
+        compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS, esModuleInterop: true },
+    }).outputText, {
+        exports, Buffer, AbortController, process: { env: {} },
         require(name) {
-            if (name === 'pink') return { baseConfig: { getConfig: async () => ({ api: { api: 'https://example.test/' }, env: 'fat' }) } };
-            if (name === 'vscode') return { authentication: { getSession: async () => { logins++; return { accessToken: 'fresh-token' }; } } };
+            if (name.endsWith('builder-config')) return { projectTempDir: 'project-temp' };
+            if (name.endsWith('/transport')) return {
+                createTransport: opts => { assert.equal(opts.accessToken, 'fresh-token'); return transport; },
+                decimalId: value => { if (typeof value !== 'string') throw new Error('invalid id'); return value; },
+                api: async (_transport, endpoint, body) => { requests.push({ endpoint, body }); return {}; },
+            };
+            if (name.endsWith('/material')) return {
+                parseContext: () => ({ context: { code_version: '9007199254740993' }, key: key = Buffer.alloc(32, 1) }),
+                prepare: async (_root, _base, _ctx, _key, binding) => {
+                    assert.equal(binding.token, 'ab'.repeat(32));
+                    return { buildId: 'prepared-reference', request: { code_version: '9007199254740993' } };
+                },
+            };
+            if (name.endsWith('/upload')) return { uploadPrepared: async (...args) => { uploads.push(args); return { package_id: '123' }; } };
             return require(name);
         },
-        fetch: async (url, options) => {
-            requests.push({ url, options });
-            return { ok: true, text: async () => JSON.stringify({ ret_code: 0, data: url.endsWith('/context') ? contextData : { link: 'https://example.test/bridge.js' } }) };
-        },
-    }, { filename: source });
-    return { hooks: exports, requests, get logins() { return logins; } };
+    }, { filename: file });
+    return { hooks: exports, requests, uploads, get key() { return key; } };
 }
+const task = () => ({ break() {}, buildExitRes: { custom: { previewUrl: 'preview' } } });
+const options = () => ({ uploadEnabled: true, appid: '42', versionName: '1.0', accessToken: 'fresh-token', bridgeLink: 'https://bridge.example/a.js', bridgeBuildToken: 'ab'.repeat(32) });
 
-test('build resolves the selected game context and bridge without changing input', async () => {
-    const host = loadHost();
-    const options = { packages: { 'web-mobile': { appid: '42', versionName: '1.2', codeVersion: 'old' } } };
-    const before = structuredClone(options);
-    const result = await host.hooks.preBuildHook(options);
-    assert.deepEqual(options, before);
-    assert.equal(result.packages['web-mobile'].codeVersion, '9007199254740993');
-    assert.equal(result.packages['web-mobile'].versionName, '1.2');
-    assert.equal(result.packages['web-mobile'].bridgeLink, 'https://example.test/bridge.js');
-    assert.equal(result.packages['web-mobile'].accessToken, 'fresh-token');
-    assert.deepEqual(JSON.parse(host.requests[0].options.body), { game_id: '42' });
+test('build owns context, strips token, freezes reference and preserves Bridge URL/preview', async () => {
+    const a = adapter(), t = task(), p = options();
+    await a.hooks.begin(t, p);
+    assert.equal(p.accessToken, undefined);
+    assert.equal(p.codeVersion, '9007199254740993');
+    assert.equal(a.requests.length, 1);
+    assert.equal(a.requests[0].endpoint, '/context');
+    assert.equal(a.requests[0].body.type, 'web-mobile');
+    await a.hooks.freeze(t, 'output', p);
+    assert.equal(p.uploadBuildId, 'prepared-reference');
+    assert.equal(p.bridgeBuildToken, undefined);
+    assert.equal(p.bridgeLink, 'https://bridge.example/a.js');
+    assert(a.key.every(x => x === 0));
+    assert.equal(t.buildExitRes.custom.previewUrl, 'preview');
+    a.hooks.cleanup(t);
 });
 
-test('build rejects a missing game or invalid context before requesting a bridge', async () => {
-    const host = loadHost({ contextData: {} });
-    await assert.rejects(host.hooks.preBuildHook({}), /Missing OpenPaaS game id/);
-    assert.equal(host.requests.length, 0);
-    await assert.rejects(host.hooks.preBuildHook({ packages: { 'web-mobile': { appid: '42' } } }), /Missing OpenPaaS code version/);
-    assert.equal(host.requests.length, 1);
+test('build-owned upload stage receives in-memory transport without persisting credentials', async () => {
+    const a = adapter(), build = task(), stage = task(), p = options();
+    await a.hooks.begin(build, p); await a.hooks.freeze(build, 'output', p);
+    await a.hooks.upload(stage, p);
+    assert.equal(a.requests.length, 1);
+    assert.equal(a.uploads.length, 1);
+    assert.equal(stage.buildExitRes.custom.upload.success, true);
+    assert.equal(p.accessToken, undefined);
+    a.hooks.cleanup(stage); a.hooks.cleanup(build);
 });
 
-test('stage refreshes credentials without replacing the built code version or token', async () => {
-    const host = loadHost();
-    const pkg = { appid: '42', codeVersion: '123', bridgeBuildToken: 'built-token', accessToken: 'expired' };
-    const patch = await host.hooks.preStageHook({ packages: { 'web-mobile': pkg } });
-    const merged = { ...pkg, ...patch.packages['web-mobile'] };
-    assert.equal(merged.accessToken, 'fresh-token');
-    assert.equal(merged.codeVersion, '123');
-    assert.equal(merged.bridgeBuildToken, 'built-token');
-    assert.equal(merged.uploadEnv, 'fat');
-    assert.equal(host.requests.length, 0);
+test('disabled preparation does not authenticate; independent upload requires prepared reference', async () => {
+    const a = adapter(), t = task();
+    await a.hooks.begin(t, {});
+    await a.hooks.freeze(t, 'output', {});
+    assert.equal(a.requests.length, 0);
+    await assert.rejects(a.hooks.upload(t, {}), /rebuild/);
 });
 
-test('preview without an OpenPaaS artifact does not request authentication', async () => {
-    const host = loadHost();
-    assert.equal(await host.hooks.preStageHook({ packages: {} }), undefined);
-    assert.equal(host.logins, 0);
+test('cleanup wipes key and restores cancellation handler after failed build', async () => {
+    const a = adapter(), t = task(), original = t.break;
+    await a.hooks.begin(t, options());
+    assert.notEqual(t.break, original);
+    t.break('cancel');
+    a.hooks.cleanup(t);
+    assert(a.key.every(x => x === 0)); assert.equal(t.break, original);
 });

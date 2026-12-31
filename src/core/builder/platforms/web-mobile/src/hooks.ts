@@ -7,9 +7,19 @@ import { InternalBuildResult, BuilderCache, IBuilder, IInterBuildTaskOption, IBu
 import { relativeUrl, transformCode } from '../../../worker/builder/utils';
 import { IBuildResult } from './type';
 import * as commonUtils from '../../web-common/utils';
-import * as webUpload from '../../web-common/upload';
-import * as webPublish from '../../web-common/publish';
+import * as webUpload from './upload-v2';
 export const throwError = true;
+
+export async function onBeforeBuild(this: IBuilder, options: IInterBuildTaskOption<'web-mobile'>, result: InternalBuildResult) {
+    const packageOptions = options.packages['web-mobile'];
+    if (options.nextStages?.includes('upload')) packageOptions.uploadEnabled = true;
+    const pending = webUpload.begin(this, packageOptions);
+    const raw = result.rawOptions.packages?.['web-mobile'];
+    if (raw) { delete raw.accessToken; delete raw.encryptKey; delete raw.bridgeBuildToken; }
+    await pending;
+}
+
+export function unload(this: IBuilder) { webUpload.cleanup(this); }
 
 export async function onAfterInit(options: IInterBuildTaskOption<'web-mobile'>, result: InternalBuildResult, cache: BuilderCache) {
 
@@ -21,7 +31,7 @@ export async function onAfterInit(options: IInterBuildTaskOption<'web-mobile'>, 
     if (options.server && !options.server.endsWith('/')) {
         options.server += '/';
     }
-    options.generateCompileConfig = false;
+    options.generateCompileConfig = options.packages['web-mobile'].uploadEnabled === true;
 }
 
 export function onAfterBundleInit(options: IInterBuildTaskOption<'web-mobile'>) {
@@ -122,8 +132,18 @@ export async function onAfterBuild(this: IBuilder, options: IInterBuildTaskOptio
     outputFileSync(result.paths.settings, JSON.stringify(result.settings, null, options.debug ? 4 : 0));
     const previewUrl = await commonUtils.getPreviewUrl(result.paths.dir, options.platform);
     this.buildExitRes.custom = {
+        ...this.buildExitRes.custom,
         previewUrl,
     };
+
+    await webUpload.freeze(this, result.paths.dir, options.packages['web-mobile']);
+    if (result.compileOptions) {
+        const saved = result.compileOptions.packages['web-mobile'];
+        delete saved.accessToken;
+        delete saved.encryptKey;
+        delete saved.bridgeBuildToken;
+        saved.uploadBuildId = options.packages['web-mobile'].uploadBuildId;
+    }
 
 }
 
@@ -135,17 +155,17 @@ export async function run(this: IBuildStageTask, root: string) {
 };
 
 export async function onBeforeUpload(this: IBuildStageTask, root: string, options: IInterBuildTaskOption<'web-mobile'>) {
-    await webUpload.onBeforeUpload('web-mobile', root, options);
+    if (!options.packages['web-mobile'].uploadBuildId) throw new Error('Web V2 prepared material is missing; enable upload and rebuild');
 }
 
 export async function upload(this: IBuildStageTask, root: string, options: IInterBuildTaskOption<'web-mobile'>) {
-    await webUpload.upload(this, 'web-mobile', root, options);
+    await webUpload.upload(this, options.packages['web-mobile']);
 }
 
 export async function onAfterUpload(this: IBuildStageTask) {
-    await webUpload.onAfterUpload(this);
+    // SUCCEEDED is verified by the upload state machine.
 }
 
 export async function publish(this: IBuildStageTask, root: string, options: IInterBuildTaskOption<'web-mobile'>) {
-    await webPublish.publish(this, 'web-mobile', root, options);
+    throw new Error('Web V2 upload registers packages automatically; publishing is not implemented');
 }

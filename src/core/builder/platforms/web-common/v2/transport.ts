@@ -1,0 +1,101 @@
+import { createHash } from 'crypto';
+
+export interface PinkTransport {
+    /** Stable authenticated account identifier; never a caller-supplied game ID. */
+    identity: string;
+    request(path: string, body: unknown, signal: AbortSignal): Promise<unknown>;
+}
+export interface TransportOptions {
+    baseUrl: string;
+    accessToken: string;
+    requireEncryption?: boolean;
+}
+export type PinkTransportFactory = (options: TransportOptions) => PinkTransport;
+const slot = Symbol.for('cocos.web-upload-v2.transport');
+const registry = globalThis as typeof globalThis & { [slot]?: PinkTransportFactory };
+
+/** Register in the process executing builder hooks. The adapter owns handshake and envelopes.
+ * It must not automatically replay POST requests, especially /upload-url and /context.
+ */
+export function setPinkTransportFactory(factory?: PinkTransportFactory): void {
+    registry[slot] = factory;
+}
+
+export class ProtocolError extends Error {
+    constructor(public readonly code: number, public readonly data: Record<string, unknown> = {}) {
+        // Do not include server messages or bodies: they can contain credentials/URLs.
+        super(`Web V2 API error ${code}`);
+    }
+}
+
+export function object(value: unknown): Record<string, any> {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) {
+        throw new Error('Invalid Web V2 response');
+    }
+    return value as Record<string, any>;
+}
+
+export function createTransport(options: TransportOptions): PinkTransport {
+    const url = new URL(options.baseUrl);
+    if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash) {
+        throw new Error('Pink API requires an HTTPS base URL without credentials');
+    }
+    if (registry[slot]) return registry[slot]!(options);
+    if (options.requireEncryption) throw new Error('Pink session encryption requires a registered transport adapter');
+    if (!options.accessToken) throw new Error('Missing Pink access token');
+    return {
+        // Conservative fallback: resume after token rotation requires an identity-aware adapter.
+        identity: createHash('sha256').update(options.accessToken).digest('hex'),
+        async request(path, body, signal) {
+            const response = await fetch(options.baseUrl.replace(/\/$/, '') + path, {
+                method: 'POST', redirect: 'error', signal,
+                headers: { 'Content-Type': 'application/json', 'x-sud-at': options.accessToken },
+                body: JSON.stringify(body),
+            });
+            if (response.status === 400 || response.status === 428) {
+                throw new Error(`Pink HTTP ${response.status}: check session encryption/handshake; no plaintext fallback`);
+            }
+            if (!response.ok) throw new ProtocolError(response.status);
+            return response.json();
+        },
+    };
+}
+
+export async function api(transport: PinkTransport, path: string, body: unknown, signal: AbortSignal) {
+    signal.throwIfAborted();
+    const timeout = AbortSignal.timeout(60000);
+    const combined = AbortSignal.any([signal, timeout]);
+    let response: unknown;
+    try { response = await transport.request('/api/game/web/package/v2/direct' + path, body, combined); }
+    catch (error) {
+        signal.throwIfAborted();
+        if (error instanceof ProtocolError) throw error;
+        // Transport exceptions may contain full URLs, request headers or decrypted bodies.
+        throw new Error('Web V2 request failed; check connection and Pink session handshake (HTTP 400/428). No automatic replay.');
+    }
+    const envelope = object(response);
+    signal.throwIfAborted();
+    if (envelope.ret_code !== 0) {
+        if (typeof envelope.ret_code !== 'number') throw new Error('Missing Web V2 ret_code');
+        throw new ProtocolError(envelope.ret_code, envelope.data ? object(envelope.data) : {});
+    }
+    return object(envelope.data);
+}
+
+export function decimalId(value: unknown): string {
+    if (typeof value !== 'string' || !/^[1-9]\d{0,18}$/.test(value) || BigInt(value) > 9223372036854775807n) {
+        throw new Error('Web V2 IDs must be positive decimal int64 strings');
+    }
+    return value;
+}
+
+export function positive(value: unknown): number {
+    if (!Number.isSafeInteger(value) || (value as number) <= 0) throw new Error('Invalid Web V2 size/count');
+    return value as number;
+}
+
+export function deadline(value: unknown): number {
+    const time = typeof value === 'string' ? Date.parse(value) : NaN;
+    if (!Number.isFinite(time)) throw new Error('Invalid Web V2 deadline');
+    return time;
+}

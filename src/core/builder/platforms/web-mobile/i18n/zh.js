@@ -1,8 +1,10 @@
 'use strict';
 
 module.exports = {
+    upload: { label: '上传', description: '上传并登记已准备的 Web V2 包' },
     title: 'Web 手机端',
     options: {
+        upload_enabled: '准备 Web V2 上传',
         web_debugger: 'VConsole',
         preview_url: '预览地址',
         preview_qrcode: '预览二维码',

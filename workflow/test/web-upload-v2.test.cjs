@@ -1,0 +1,261 @@
+const assert = require('node:assert/strict');
+const { test } = require('node:test');
+const fs = require('node:fs/promises');
+const os = require('node:os');
+const path = require('node:path');
+const { createDecipheriv, createHash } = require('node:crypto');
+require('ts-node').register({ transpileOnly: true });
+const { prepare, parseContext, recordDir, save } = require('../../src/core/builder/platforms/web-common/v2/material.ts');
+const { uploadPrepared } = require('../../src/core/builder/platforms/web-common/v2/upload.ts');
+const { createTransport, setPinkTransportFactory, decimalId, ProtocolError } = require('../../src/core/builder/platforms/web-common/v2/transport.ts');
+const { crc_64_xz } = require('js-crc/models');
+const JsZip = require('jszip');
+const binding = { identity: 'account-1', baseUrl: 'https://pink.example', gameId: '9007199254740993', version: '1.0', token: 'ab'.repeat(32), entryPath: 'index.html' };
+const context = { code_version: '9007199254740994', policy_version: '1', max_file_size_bytes: 1e6,
+    upload_config: { chunk_size: 64, chunk_threshold: 1e6 }, multipart_checksum: 'CRC64_ECMA' };
+const now = Date.parse('2026-12-31T00:00:00Z');
+const iso = delta => new Date(now + delta).toISOString();
+async function fixture(t, multipart = false) {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'web-v2-test-'));
+    t.after(() => fs.rm(root, { recursive: true, force: true }));
+    const source = path.join(root, 'source');
+    const base = path.join(root, 'cache');
+    await fs.mkdir(source);
+    await fs.writeFile(path.join(source, 'index.html'), '<html><script>hello()</script></html>');
+    await fs.writeFile(path.join(source, 'cocos.compile.config.json'), 'MUST_NOT_BE_IN_ZIP');
+    const key = Buffer.alloc(32, 5);
+    const config = { ...context, upload_config: { ...context.upload_config, chunk_threshold: multipart ? 1 : 1e6 } };
+    const record = await prepare(source, base, config, key, binding, new AbortController().signal);
+    assert(key.every(x => x === 0));
+    return { source, base, record, dir: recordDir(base, record.buildId), config };
+}
+function signature(record, expires = 50000, selected) {
+    const credential = n => ({ upload_url: `https://cos.example/part-${n}?signature=private`, upload_headers: { 'Content-Type': 'application/octet-stream' }, url_expires_at: iso(expires) });
+    return { upload_package_id: '123', mode: record.request.mode, upload_deadline: iso(60000), confirm_deadline: iso(120000),
+        ...(record.request.mode === 'presigned_put' ? credential(0) : { chunk_size: record.chunkSize, part_count: record.request.file.parts.length,
+            part_urls: (selected || record.request.file.parts.map(p => p.part_number)).map(n => ({ part_number: n, ...credential(n) })) }) };
+}
+function status(state = 'WAIT_UPLOAD') {
+    return { upload_package_id: '123', state, next_action: state === 'WAIT_UPLOAD' ? 'UPLOAD' : 'POLL_STATUS', retry_after_ms: 1,
+        ...(state === 'SUCCEEDED' ? { result: { package_id: '456', game_id: binding.gameId, type: 'web-mobile', version: binding.version, code_version: context.code_version } } : {}) };
+}
+const deps = { now: () => now, sleep: async () => {} };
+function transport(fn) { return { identity: binding.identity, request: async (p, b, s) => ({ ret_code: 0, data: await fn(p.split('/direct')[1], b, s) }) }; }
+
+test('AES-256-GCM layout, ZIP exclusions, key wipe and ZIP-size boundary', async t => {
+    const f = await fixture(t);
+    const encrypted = await fs.readFile(path.join(f.dir, 'package.bin'));
+    const decipher = createDecipheriv('aes-256-gcm', Buffer.alloc(32, 5), encrypted.subarray(0, 12));
+    decipher.setAuthTag(encrypted.subarray(-16));
+    const plain = Buffer.concat([decipher.update(encrypted.subarray(12, -16)), decipher.final()]);
+    const zip = await JsZip.loadAsync(plain);
+    assert.deepEqual(Object.keys(zip.files), ['index.html']);
+    assert.match(await zip.file('index.html').async('string'), /hello/);
+    const exact = { ...context, max_file_size_bytes: plain.length };
+    const r = await prepare(f.source, f.base, exact, Buffer.alloc(32, 6), binding, new AbortController().signal);
+    assert.equal(r.request.file.file_size, plain.length + 28);
+    await assert.rejects(prepare(f.source, f.base, { ...exact, max_file_size_bytes: plain.length - 1 }, Buffer.alloc(32, 6), binding, new AbortController().signal), /ZIP exceeds maxFileSizeBytes/);
+    const stored = await fs.readFile(path.join(f.dir, 'record.json'), 'utf8');
+    assert(!stored.includes(binding.token));
+    assert(!stored.includes('secret'));
+});
+
+test('COS CRC64 fixture and lossless int64 IDs', () => {
+    assert.equal(crc_64_xz('123456789'), '995dc9bbdf1939fa');
+    assert.equal(decimalId('9007199254740993'), '9007199254740993');
+    for (const id of [9007199254740993, '01', '0', '9223372036854775808']) assert.throws(() => decimalId(id));
+    assert.throws(() => parseContext({ ...context, secret: 'bad' }), /secret/);
+});
+
+test('whole upload lost PUT and complete replies reconcile without replaying bytes', async t => {
+    const f = await fixture(t);
+    let complete = false, puts = 0;
+    const calls = [];
+    const tr = transport(async (endpoint, body) => {
+        calls.push(endpoint);
+        if (endpoint === '/upload-url') { assert.deepEqual(body, f.record.request); return signature(f.record); }
+        assert.deepEqual(body, { upload_package_id: '123' });
+        if (endpoint === '/status') return status(complete ? 'SUCCEEDED' : 'WAIT_UPLOAD');
+        if (endpoint === '/complete') { complete = true; throw new Error('reply lost'); }
+        throw new Error(endpoint);
+    });
+    const result = await uploadPrepared(f.base, f.record.buildId, tr, binding, new AbortController().signal, { ...deps, put: async () => { puts++; throw new Error('PUT reply lost'); } });
+    assert.equal(result.package_id, '456'); assert.equal(puts, 1);
+    assert.equal(calls.filter(x => x === '/upload-url').length, 1);
+    const stored = await fs.readFile(path.join(f.dir, 'record.json'), 'utf8');
+    assert(!stored.includes('signature=private'));
+});
+
+test('multipart refresh only missing parts, lost reply reconciles and accepted state only polls', async t => {
+    const f = await fixture(t, true);
+    const uploaded = new Set([1]);
+    const puts = [], refreshes = [];
+    let completed = false, acceptedPolls = 0;
+    const tr = transport(async (endpoint, body) => {
+        if (endpoint === '/upload-url') return signature(f.record, 1000);
+        if (endpoint === '/status') return status(completed ? (++acceptedPolls === 1 ? 'PROCESSING' : 'SUCCEEDED') : 'WAIT_UPLOAD');
+        if (endpoint === '/part/progress') return { upload_package_id: '123', state: 1, part_count: f.record.request.file.parts.length,
+            uploaded_parts: [...uploaded].map(n => ({ part_number: n, etag: 'etag' })),
+            missing_parts: f.record.request.file.parts.map(p => p.part_number).filter(n => !uploaded.has(n)) };
+        if (endpoint === '/upload-url/refresh') { refreshes.push(body); return signature(f.record, 50000, body.parts.map(p => p.part_number)); }
+        if (endpoint === '/complete') { assert.equal(uploaded.size, f.record.request.file.parts.length); completed = true; return status('CONFIRMING'); }
+        throw new Error(endpoint);
+    });
+    await uploadPrepared(f.base, f.record.buildId, tr, binding, new AbortController().signal, { ...deps, put: async (_path, start, end) => {
+        const n = start / f.record.chunkSize + 1;
+        assert(end < f.record.request.file.file_size);
+        puts.push(n); uploaded.add(n);
+        if (puts.length === 1) throw new Error('lost reply');
+    } });
+    assert(!puts.includes(1)); assert.equal(new Set(puts).size, puts.length);
+    assert.deepEqual(refreshes[0], { upload_package_id: '123', parts: f.record.request.file.parts.slice(1) });
+});
+
+test('unknown first-sign outcome is persisted and never automatically replayed', async t => {
+    const f = await fixture(t); let calls = 0;
+    const tr = transport(() => { calls++; throw new Error('network'); });
+    await assert.rejects(uploadPrepared(f.base, f.record.buildId, tr, binding, new AbortController().signal, deps));
+    await assert.rejects(uploadPrepared(f.base, f.record.buildId, tr, binding, new AbortController().signal, deps), /outcome unknown/);
+    assert.equal(calls, 1);
+});
+
+test('explicit initial rate limit permits bounded replay with identical material', async t => {
+    const f = await fixture(t); let initial = 0, done = false;
+    const tr = transport((p, body) => {
+        if (p === '/upload-url') { assert.deepEqual(body, f.record.request); if (++initial === 1) throw new ProtocolError(48014, { retry_after_ms: 1000 }); return signature(f.record); }
+        if (p === '/status') return status(done ? 'SUCCEEDED' : 'WAIT_UPLOAD');
+        if (p === '/complete') { done = true; return status('CONFIRMING'); }
+        throw new Error(p);
+    });
+    await uploadPrepared(f.base, f.record.buildId, tr, binding, new AbortController().signal, { ...deps, put: async () => {} });
+    assert.equal(initial, 2);
+});
+
+test('resume begins with status, missing ciphertext integrity/identity prevents network', async t => {
+    const f = await fixture(t); const r = f.record;
+    Object.assign(r, { uploadId: '123', uploadDeadline: iso(60000), confirmDeadline: iso(120000) });
+    await save(f.dir, r);
+    const calls = [];
+    const tr = transport(p => { calls.push(p); return status('SUCCEEDED'); });
+    await uploadPrepared(f.base, r.buildId, tr, binding, new AbortController().signal, deps);
+    assert.deepEqual(calls, ['/status']);
+    await assert.rejects(uploadPrepared(f.base, r.buildId, { ...tr, identity: 'different' }, binding, new AbortController().signal, deps), /does not match/);
+    await fs.appendFile(path.join(f.dir, 'package.bin'), 'changed');
+    await assert.rejects(uploadPrepared(f.base, r.buildId, tr, binding, new AbortController().signal, deps), /ciphertext/);
+    assert.equal(calls.length, 1);
+});
+
+test('expired upload window permits multipart reconciliation/complete but no missing-part PUT', async t => {
+    for (const missing of [true, false]) {
+        const f = await fixture(t, true);
+        Object.assign(f.record, { uploadId: '123', uploadDeadline: iso(-1000), confirmDeadline: iso(120000) });
+        await save(f.dir, f.record); let done = false;
+        const tr = transport(p => {
+            if (p === '/status') return status(done ? 'SUCCEEDED' : 'WAIT_UPLOAD');
+            if (p === '/part/progress') return { upload_package_id: '123', state: 1, part_count: f.record.request.file.parts.length,
+                missing_parts: missing ? [1] : [], uploaded_parts: f.record.request.file.parts.filter(p => !missing || p.part_number !== 1).map(p => ({ part_number: p.part_number, etag: 'ok' })) };
+            if (p === '/complete') { done = true; return status('CONFIRMING'); }
+            throw new Error('Unexpected ' + p);
+        });
+        const promise = uploadPrepared(f.base, f.record.buildId, tr, binding, new AbortController().signal, { ...deps, put: async () => assert.fail('must not PUT') });
+        if (missing) await assert.rejects(promise, /deadline expired/); else await promise;
+    }
+});
+
+test('403 before URL expiry stops without refresh loop; cancellation prevents complete', async t => {
+    for (const cancel of [false, true]) {
+        const f = await fixture(t); const controller = new AbortController(); const calls = [];
+        const tr = transport(p => { calls.push(p); if (p === '/upload-url') return signature(f.record); return status(); });
+        await assert.rejects(uploadPrepared(f.base, f.record.buildId, tr, binding, controller.signal, { ...deps, put: async () => {
+            if (cancel) controller.abort(); else throw new ProtocolError(403);
+        } }));
+        assert(!calls.includes('/complete')); assert(!calls.includes('/upload-url/refresh'));
+    }
+});
+
+test('terminal registration unknown stops; mismatched success is rejected', async t => {
+    for (const invalidSuccess of [false, true]) {
+        const f = await fixture(t); Object.assign(f.record, { uploadId: '123' }); await save(f.dir, f.record);
+        let calls = 0;
+        const tr = transport(() => { calls++; const s = status(invalidSuccess ? 'SUCCEEDED' : 'REGISTRATION_UNKNOWN'); if (invalidSuccess) s.result.game_id = '999'; return s; });
+        await assert.rejects(uploadPrepared(f.base, f.record.buildId, tr, binding, new AbortController().signal, deps), invalidSuccess ? /binding mismatch/ : /REGISTRATION_UNKNOWN/);
+        assert.equal(calls, 1);
+    }
+});
+
+test('transport adapter is required for enforced encryption; plain transport never follows redirects', async () => {
+    assert.throws(() => createTransport({ baseUrl: binding.baseUrl, accessToken: 'test', requireEncryption: true }), /adapter/);
+    const tr = { identity: 'stable-account', request: async () => ({ ret_code: 0, data: {} }) };
+    setPinkTransportFactory(() => tr);
+    try { assert.equal(createTransport({ baseUrl: binding.baseUrl, accessToken: '', requireEncryption: true }), tr); }
+    finally { setPinkTransportFactory(); }
+    const original = global.fetch;
+    global.fetch = async (_url, init) => {
+        assert.equal(init.method, 'POST'); assert.equal(init.redirect, 'error'); assert.equal(init.headers['x-sud-at'], 'test');
+        assert(!('x-sud-encrypt-request' in init.headers)); return { status: 428, ok: false };
+    };
+    try { await assert.rejects(createTransport({ baseUrl: binding.baseUrl, accessToken: 'test' }).request('/context', {}, new AbortController().signal), /handshake/); }
+    finally { global.fetch = original; }
+});
+
+test('empty refresh response reconciles again instead of using superseded signatures', async t => {
+    const f = await fixture(t, true);
+    let refreshed = false, done = false, progressCalls = 0;
+    const tr = transport((endpoint, body) => {
+        if (endpoint === '/upload-url') return signature(f.record, 1000);
+        if (endpoint === '/status') return status(done ? 'SUCCEEDED' : 'WAIT_UPLOAD');
+        if (endpoint === '/part/progress') { progressCalls++; return {
+            upload_package_id: '123', state: 1, part_count: f.record.request.file.parts.length,
+            missing_parts: refreshed ? [] : f.record.request.file.parts.map(p => p.part_number),
+            uploaded_parts: refreshed ? f.record.request.file.parts.map(p => ({ part_number: p.part_number, etag: 'ok' })) : [],
+        }; }
+        if (endpoint === '/upload-url/refresh') { refreshed = true; return signature(f.record, 50000, []); }
+        if (endpoint === '/complete') { done = true; return status('CONFIRMING'); }
+        throw new Error(endpoint);
+    });
+    await uploadPrepared(f.base, f.record.buildId, tr, binding, new AbortController().signal, { ...deps, put: async () => assert.fail('already arrived') });
+    assert.equal(progressCalls, 2);
+});
+
+test('real PUT stream sends exact encrypted byte ranges and only signed headers', async t => {
+    const f = await fixture(t, true); const uploaded = new Set(); let done = false;
+    const bytes = await fs.readFile(path.join(f.dir, 'package.bin'));
+    const original = global.fetch;
+    global.fetch = async (url, init) => {
+        const n = Number(new URL(url).pathname.split('-').pop());
+        const chunks = [];
+        for await (const chunk of init.body) chunks.push(chunk);
+        const received = Buffer.concat(chunks);
+        assert.equal(init.method, 'PUT'); assert.equal(init.redirect, 'error');
+        assert.equal(init.headers['x-sud-at'], undefined);
+        assert.equal(Number(init.headers['Content-Length']), received.length);
+        assert.equal(createHash('md5').update(received).digest('hex'), f.record.request.file.parts[n - 1].md5);
+        assert.deepEqual(received, bytes.subarray((n - 1) * f.record.chunkSize, n * f.record.chunkSize));
+        uploaded.add(n); return { ok: true, body: { cancel: async () => {} } };
+    };
+    const tr = transport(p => {
+        if (p === '/upload-url') return signature(f.record);
+        if (p === '/status') return status(done ? 'SUCCEEDED' : 'WAIT_UPLOAD');
+        if (p === '/part/progress') return { upload_package_id: '123', state: 1, part_count: f.record.request.file.parts.length,
+            missing_parts: f.record.request.file.parts.map(p => p.part_number).filter(n => !uploaded.has(n)),
+            uploaded_parts: [...uploaded].map(n => ({ part_number: n, etag: 'ok' })) };
+        if (p === '/complete') { done = true; return status('CONFIRMING'); }
+        throw new Error(p);
+    });
+    try { await uploadPrepared(f.base, f.record.buildId, tr, binding, new AbortController().signal, deps); }
+    finally { global.fetch = original; }
+    assert.equal(uploaded.size, f.record.request.file.parts.length);
+});
+
+test('exclusive lock and accepted-state regression prevent additional uploads', async t => {
+    const f = await fixture(t); let calls = 0;
+    const tr = transport(() => { calls++; return status(); });
+    const lock = path.join(f.dir, 'upload.lock');
+    await fs.writeFile(lock, 'another uploader');
+    await assert.rejects(uploadPrepared(f.base, f.record.buildId, tr, binding, new AbortController().signal, deps), /locked/);
+    assert.equal(await fs.readFile(lock, 'utf8'), 'another uploader'); assert.equal(calls, 0);
+    await fs.rm(lock);
+    Object.assign(f.record, { uploadId: '123', state: 'PROCESSING' }); await save(f.dir, f.record);
+    await assert.rejects(uploadPrepared(f.base, f.record.buildId, tr, binding, new AbortController().signal, deps), /regressed/);
+    assert.equal(calls, 1);
+});

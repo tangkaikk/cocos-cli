@@ -4,11 +4,14 @@ import { InternalBuildResult } from '../../../@types/protected';
 export type IOrientation = 'auto' | 'landscape' | 'portrait';
 export type UploadEnv = 'dev' | 'fat' | 'prod';
 export interface IOptions {
+    uploadEnabled?: boolean;
+    uploadBuildId?: string;
+    requireSessionEncryption?: boolean;
     appid?: string;
     versionName?: string;
     uploadEnv?: UploadEnv;
     accessToken?: string;
-    codeVersion?: string | number | null;
+    codeVersion?: string;
     bridgeLink?: string;
     bridgeBuildToken?: string;
     entryPath?: string;

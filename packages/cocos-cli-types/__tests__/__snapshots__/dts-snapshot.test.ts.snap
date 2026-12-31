@@ -6619,6 +6619,11 @@ export declare class PathCaseConflictError extends Error {
     constructor(existingPath: string, incomingPath: string);
 }
 export declare type Physics = 'cannon' | 'ammo' | 'builtin';
+export declare interface PinkTransport {
+    identity: string;
+    request(path: string, body: unknown, signal: AbortSignal): Promise<unknown>;
+}
+export declare type PinkTransportFactory = (options: TransportOptions) => PinkTransport;
 export declare type Platform = InternalPlatform | string;
 export declare interface PlatformBuildSchema {
     common: ICocosConfigurationPropertySchema;
@@ -7271,6 +7276,7 @@ export declare interface SerializedAssetFinder {
 export declare interface SerializedTimings {
         [label: string]: [number, number, number];
 }
+export declare function setWebUploadTransport(factory?: PinkTransportFactory): Promise<void>;
 export declare interface SharedSettings {
     useDefineForClassFields: boolean;
     allowDeclareFields: boolean;
@@ -7707,6 +7713,11 @@ export declare interface TransformPluginContext extends PluginContext {
         getCombinedSourcemap: () => SourceMap;
 }
 export declare type TransformResult = string | null | void | Partial<SourceDescription>;
+export declare interface TransportOptions {
+    baseUrl: string;
+    accessToken: string;
+    requireEncryption?: boolean;
+}
 export declare interface TreeshakingOptions
     extends Partial<Omit<NormalizedTreeshakingOptions, 'moduleSideEffects'>> {
         moduleSideEffects?: ModuleSideEffectsOption;
@@ -7918,11 +7929,14 @@ export declare interface webDesktopOptions {
 }
 export declare type WebMobileBuildOptions = IBuildTaskOption<'web-mobile'>;
 export declare interface webMobileOptions {
+    uploadEnabled?: boolean;
+    uploadBuildId?: string;
+    requireSessionEncryption?: boolean;
     appid?: string;
     versionName?: string;
     uploadEnv?: UploadEnv;
     accessToken?: string;
-    codeVersion?: string | number | null;
+    codeVersion?: string;
     bridgeLink?: string;
     bridgeBuildToken?: string;
     entryPath?: string;

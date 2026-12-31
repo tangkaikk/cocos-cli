@@ -3,6 +3,13 @@ export type { BuildInitializationOptions, BuildRegistration };
 /** Explicit registration, platform-scoped processors and task hook lifecycle. */
 export const registrationVersion = 2;
 
+export type { PinkTransport, PinkTransportFactory, TransportOptions } from '../../core/builder/platforms/web-common/v2/transport';
+/** Call in the builder host process before creating Web V2 tasks. */
+export async function setWebUploadTransport(factory?: import('../../core/builder/platforms/web-common/v2/transport').PinkTransportFactory): Promise<void> {
+    const transport = await importPackModule<typeof import('../../core/builder/platforms/web-common/v2/transport')>('builder-web-common', 'core/builder/platforms/web-common/v2/transport');
+    transport.setPinkTransportFactory(factory);
+}
+
 import type { BuildStageProgressCallback, IBuildCommandOption, IBuildResultData, IBuildStageOptions, IBuildTaskOption, IBundleBuildOptions, IPackOptions, IPreviewSettingsResult, Platform, PreviewPackResult } from '../../core/builder/@types/private';
 import type { BuildConfiguration } from '../../core/builder/@types/config-export';
 import type { BuildCheckResult, PlatformBuildSchema, PlatformConfigItem } from '../../core/builder/@types/protected';

@@ -5,7 +5,6 @@ import { IPlatformBuildPluginConfig } from '../../../@types/protected';
 import { GlobalPaths } from '../../../../../global';
 
 const PLATFORM = 'web-mobile';
-const ENCRYPT_KEY_PATTERN = /^\w{32}$/;
 
 
 const config: IPlatformBuildPluginConfig = {
@@ -13,12 +12,6 @@ const config: IPlatformBuildPluginConfig = {
     platformType: 'HTML5',
     doc: 'editor/publish/publish-web.html',
     hooks: './src/hooks',
-    verifyRuleMap: {
-        encryptKey: {
-            func: (value: string) => ENCRYPT_KEY_PATTERN.test(String(value ?? '').trim()),
-            message: 'i18n:web-mobile.tips.encrypt_key_error',
-        },
-    },
     textureCompressConfig: {
         platformType: 'web',
         support: {
@@ -87,6 +80,9 @@ const config: IPlatformBuildPluginConfig = {
         },
     },
     options: {
+        uploadEnabled: { type: 'boolean', default: false, label: 'i18n:web-mobile.options.upload_enabled' },
+        uploadBuildId: { type: 'string', default: '', hidden: true },
+        requireSessionEncryption: { type: 'boolean', default: false, hidden: true },
         appid: {
             label: 'i18n:web-mobile.options.app_id',
             description: 'i18n:web-mobile.options.app_id_hint',
@@ -148,14 +144,6 @@ const config: IPlatformBuildPluginConfig = {
             hidden: true,
             label: 'Entry Path',
         },
-        encryptKey: {
-            default: '00112233445566778899aabbccddeeff',
-            type: 'string',
-            hidden: true,
-            label: 'i18n:web-mobile.options.encrypt_key',
-            description: 'i18n:web-mobile.options.encrypt_key_hint',
-            verifyRules: ['required', 'encryptKey'],
-        },
         useWebGPU: {
             label: 'WEBGPU',
             type: 'boolean',
@@ -189,8 +177,8 @@ const config: IPlatformBuildPluginConfig = {
     }, {
         name: 'upload',
         hook: 'upload',
-        displayName: 'i18n:web-mobile.publish.label',
-        description: 'i18n:web-mobile.publish.description',
+        displayName: 'i18n:web-mobile.upload.label',
+        description: 'i18n:web-mobile.upload.description',
         parallelism: 'all',
     }],
 };

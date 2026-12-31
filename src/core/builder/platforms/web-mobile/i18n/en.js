@@ -1,8 +1,10 @@
 'use strict';
 
 module.exports = {
+    upload: { label: 'Upload', description: 'Upload and register the prepared Web V2 package' },
     title: 'Web Mobile',
     options: {
+        upload_enabled: 'Prepare Web V2 upload',
         web_debugger: 'VConsole',
         preview_url: 'Preview URL',
         preview_qrcode: 'Preview QRCode',
