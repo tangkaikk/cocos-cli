@@ -1,24 +1,9 @@
 import { createHash } from 'crypto';
 
-export interface PinkTransport {
-    /** Stable authenticated account identifier; never a caller-supplied game ID. */
-    identity: string;
-    request(path: string, body: unknown, signal: AbortSignal): Promise<unknown>;
-}
-export interface TransportOptions {
+/** Request credentials are held in memory only, never persisted with upload records. */
+export interface ApiOptions {
     baseUrl: string;
     accessToken: string;
-    requireEncryption?: boolean;
-}
-export type PinkTransportFactory = (options: TransportOptions) => PinkTransport;
-const slot = Symbol.for('cocos.web-upload-v2.transport');
-const registry = globalThis as typeof globalThis & { [slot]?: PinkTransportFactory };
-
-/** Register in the process executing builder hooks. The adapter owns handshake and envelopes.
- * It must not automatically replay POST requests, especially /upload-url and /context.
- */
-export function setPinkTransportFactory(factory?: PinkTransportFactory): void {
-    registry[slot] = factory;
 }
 
 export class ProtocolError extends Error {
@@ -86,37 +71,36 @@ export async function requestOpenPaasApi(baseUrl: string, accessToken: string, a
     return readEnvelope(envelope);
 }
 
-export function createTransport(options: TransportOptions): PinkTransport {
+export function normalizeApiOptions(options: ApiOptions): ApiOptions {
     options = { ...options, baseUrl: options.baseUrl.trim().replace(/\/$/, ''), accessToken: options.accessToken.trim() };
     const url = new URL(options.baseUrl);
     if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash) {
         throw new Error('Pink API requires an HTTPS base URL without credentials');
     }
-    if (registry[slot]) return registry[slot]!(options);
-    if (options.requireEncryption) throw new Error('Pink session encryption requires a registered transport adapter');
     if (!options.accessToken) throw new Error('Missing Pink access token');
-    return {
-        // Conservative fallback: resume after token rotation requires an identity-aware adapter.
-        identity: createHash('sha256').update(options.accessToken).digest('hex'),
-        request: (path, body, signal) => requestOpenPaasApi(options.baseUrl, options.accessToken, path, body, signal),
-    };
+    return options;
 }
 
-export async function api(transport: PinkTransport, path: string, body: unknown, signal: AbortSignal) {
+/** Token rotation cannot establish account continuity; reject resume with a different token. */
+export function tokenIdentity(accessToken: string): string {
+    return createHash('sha256').update(accessToken.trim()).digest('hex');
+}
+
+export async function api(options: ApiOptions, path: string, body: unknown, signal: AbortSignal) {
     signal.throwIfAborted();
+    const { baseUrl, accessToken } = normalizeApiOptions(options);
     const timeout = AbortSignal.timeout(60000);
     const combined = AbortSignal.any([signal, timeout]);
-    let response: unknown;
-    try { response = await transport.request('/api/game/web/package/v2/direct' + path, body, combined); }
+    let response: OpenPaasResponse;
+    try { response = await requestOpenPaasApi(baseUrl, accessToken, '/api/game/web/package/v2/direct' + path, body, combined); }
     catch (error) {
         signal.throwIfAborted();
         if (error instanceof ProtocolError) throw error;
-        // Transport exceptions may contain full URLs, request headers or decrypted bodies.
-        throw new Error('Web V2 request failed; check connection or the configured transport. No automatic request replay.');
+        // Network exceptions may contain full URLs or request headers.
+        throw new Error('Web V2 request failed; check connection. No automatic request replay.');
     }
     signal.throwIfAborted();
-    // Also validate envelopes returned by an optional host adapter.
-    return readEnvelope(response).data;
+    return response.data;
 }
 
 export function decimalId(value: unknown): string {

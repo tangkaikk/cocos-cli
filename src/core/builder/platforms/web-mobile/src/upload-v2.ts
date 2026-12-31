@@ -1,14 +1,14 @@
 import { join } from 'path';
 import { IOptions } from './type';
 import builderConfig from '../../../share/builder-config';
-import { api, createTransport, decimalId, PinkTransport } from '../../web-common/v2/transport';
+import { api, normalizeApiOptions, decimalId, ApiOptions, tokenIdentity } from '../../web-common/v2/api';
 import { Context, parseContext, prepare } from '../../web-common/v2/material';
 import { uploadPrepared, UploadStateError } from '../../web-common/v2/upload';
 
 interface Task { break?: (...args: any[]) => any; buildExitRes: { custom: Record<string, any> } }
-interface Runtime { controller: AbortController; transport: PinkTransport; baseUrl: string; context?: Context; key?: Buffer; buildId?: string; restore: () => void }
+interface Runtime { controller: AbortController; apiOptions: ApiOptions; baseUrl: string; context?: Context; key?: Buffer; buildId?: string; restore: () => void }
 const runtimes = new WeakMap<object, Runtime>();
-const handoffs = new Map<string, { owner: object; transport: PinkTransport; baseUrl: string }>();
+const handoffs = new Map<string, { owner: object; apiOptions: ApiOptions; baseUrl: string }>();
 const endpoints = { dev: 'https://dev-agent-api.s00.tech', fat: 'https://fat-agent-api.s00.tech', prod: 'https://cn-000-agent-api.s01.tech' };
 const cacheRoot = () => join(builderConfig.projectTempDir, 'web-upload-v2');
 
@@ -33,13 +33,12 @@ function runtime(task: Task, options: IOptions): Runtime {
     delete options.accessToken;
     delete options.encryptKey;
     const handoff = options.uploadBuildId && handoffs.get(options.uploadBuildId);
-    const transport = handoff && handoff.baseUrl === baseUrl && !accessToken
-        ? handoff.transport : createTransport({ baseUrl, accessToken, requireEncryption: options.requireSessionEncryption });
-    if (!transport.identity) throw new Error('Pink transport must identify the authenticated account');
+    const apiOptions = handoff && handoff.baseUrl === baseUrl && !accessToken
+        ? handoff.apiOptions : normalizeApiOptions({ baseUrl, accessToken });
     const controller = new AbortController();
     const original = task.break;
     if (original) task.break = function (...args) { controller.abort(); return original.apply(this, args); };
-    const value = { controller, transport, baseUrl, restore: () => { if (original) task.break = original; } };
+    const value = { controller, apiOptions, baseUrl, restore: () => { if (original) task.break = original; } };
     runtimes.set(task, value);
     return value;
 }
@@ -59,7 +58,7 @@ export async function begin(task: Task, options: IOptions): Promise<void> {
     if (!options.versionName?.trim()) throw new Error('Missing Web package version');
     if (options.entryPath && options.entryPath !== 'index.html') throw new Error('This Web Mobile template currently requires entryPath=index.html');
     const value = runtime(task, options);
-    const response = await api(value.transport, '/context', { game_id: options.appid, type: 'web-mobile' }, value.controller.signal);
+    const response = await api(value.apiOptions, '/context', { game_id: options.appid, type: 'web-mobile' }, value.controller.signal);
     const parsed = parseContext(response);
     value.context = parsed.context;
     value.key = parsed.key;
@@ -74,12 +73,12 @@ export async function freeze(task: Task, root: string, options: IOptions): Promi
     if (!token || !/^[a-f0-9]{64}$/.test(token)) throw new Error('Missing Bridge build token');
     try {
         const record = await prepare(root, cacheRoot(), value.context, value.key, {
-            identity: value.transport.identity, baseUrl: value.baseUrl, gameId: options.appid!,
+            identity: tokenIdentity(value.apiOptions.accessToken), baseUrl: value.baseUrl, gameId: options.appid!,
             version: options.versionName!, token, entryPath: options.entryPath || 'index.html',
         }, value.controller.signal);
         options.uploadBuildId = record.buildId;
         value.buildId = record.buildId;
-        handoffs.set(record.buildId, { owner: task, transport: value.transport, baseUrl: value.baseUrl });
+        handoffs.set(record.buildId, { owner: task, apiOptions: value.apiOptions, baseUrl: value.baseUrl });
         task.buildExitRes.custom = { ...task.buildExitRes.custom, upload: { prepared: true, buildId: record.buildId, codeVersion: record.request.code_version } };
     } finally { value.key.fill(0); delete value.key; delete options.bridgeBuildToken; }
 }
@@ -89,7 +88,7 @@ export async function upload(task: Task, options: IOptions): Promise<void> {
     const value = runtime(task, options);
     task.buildExitRes.custom = { ...task.buildExitRes.custom, upload: { pending: true, success: false, buildId: options.uploadBuildId } };
     try {
-        const result = await uploadPrepared(cacheRoot(), options.uploadBuildId, value.transport, {
+        const result = await uploadPrepared(cacheRoot(), options.uploadBuildId, value.apiOptions, {
             baseUrl: value.baseUrl, gameId: options.appid!, version: options.versionName!,
         }, value.controller.signal);
         task.buildExitRes.custom.upload = { pending: false, success: true, buildId: options.uploadBuildId, result };

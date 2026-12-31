@@ -6,7 +6,7 @@ import { Readable, Transform } from 'stream';
 import { pipeline } from 'stream/promises';
 import JsZip from 'jszip';
 import { crc_64_xz } from 'js-crc/models';
-import { decimalId, object, positive } from './transport';
+import { decimalId, object, positive } from './api';
 
 export interface Context {
     code_version: string; policy_version: string; max_file_size_bytes: number;

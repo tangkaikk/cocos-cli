@@ -6,7 +6,6 @@ export type UploadEnv = 'dev' | 'fat' | 'prod';
 export interface IOptions {
     uploadEnabled?: boolean;
     uploadBuildId?: string;
-    requireSessionEncryption?: boolean;
     appid?: string;
     versionName?: string;
     uploadEnv?: UploadEnv;

@@ -1,7 +1,7 @@
 import { promises as fs, createReadStream } from 'fs';
 import { join } from 'path';
 import { setTimeout as delay } from 'timers/promises';
-import { api, deadline, decimalId, object, PinkTransport, ProtocolError } from './transport';
+import { api, deadline, decimalId, object, ApiOptions, tokenIdentity, normalizeApiOptions, ProtocolError } from './api';
 import { digest, RecordData, recordDir, save } from './material';
 
 interface Credential { upload_url: string; upload_headers: Record<string, string>; url_expires_at: string }
@@ -80,9 +80,11 @@ async function put(path: string, start: number, end: number, signed: Credential,
 }
 
 /** Resumes only frozen ciphertext. No context fetch or encryption is allowed here. */
-export async function uploadPrepared(base: string, buildId: string, transport: PinkTransport,
+export async function uploadPrepared(base: string, buildId: string, apiOptions: ApiOptions,
     binding: { baseUrl: string; gameId: string; version: string }, signal: AbortSignal,
     dependencies: UploadDependencies = {}): Promise<Record<string, unknown>> {
+    apiOptions = normalizeApiOptions(apiOptions);
+    if (apiOptions.baseUrl !== binding.baseUrl) throw new Error('Upload API URL does not match prepared binding');
     const dir = recordDir(base, buildId);
     const lockPath = join(dir, 'upload.lock');
     // Exclusive across processes. A crash leaves a lock requiring explicit operator recovery.
@@ -90,7 +92,7 @@ export async function uploadPrepared(base: string, buildId: string, transport: P
     try {
         await lock.writeFile(JSON.stringify({ pid: process.pid, createdAt: new Date().toISOString() }));
         const record: RecordData = JSON.parse(await fs.readFile(join(dir, 'record.json'), 'utf8'));
-        if (record.schema !== 1 || record.buildId !== buildId || record.identity !== transport.identity || record.baseUrl !== binding.baseUrl
+        if (record.schema !== 1 || record.buildId !== buildId || record.identity !== tokenIdentity(apiOptions.accessToken) || record.baseUrl !== binding.baseUrl
             || record.request.game_id !== decimalId(binding.gameId) || record.request.type !== 'web-mobile'
             || record.request.metadata.version !== binding.version) throw new Error('Upload environment/account/game/version does not match prepared material');
         const path = join(dir, 'package.bin');
@@ -105,7 +107,7 @@ export async function uploadPrepared(base: string, buildId: string, transport: P
             if (ms > 15 * 60 * 1000) throw new Error('Server requests a longer backoff; resume this upload later');
             return sleep(ms, signal);
         };
-        const call = (endpoint: string, body: unknown) => api(transport, endpoint, body, signal);
+        const call = (endpoint: string, body: unknown) => api(apiOptions, endpoint, body, signal);
         const signatures = new Map<number, Credential>();
         const multipart = record.request.mode === 'presigned_multipart';
         const parts = record.request.file.parts || [];

@@ -10,17 +10,17 @@ function adapter(env = {}) {
     const file = path.resolve(__dirname, '../../src/core/builder/platforms/web-mobile/src/upload-v2.ts');
     const exports = {}, requests = [], uploads = [];
     let key;
-    const transport = { identity: 'account' };
     vm.runInNewContext(ts.transpileModule(fs.readFileSync(file, 'utf8'), {
         compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS, esModuleInterop: true },
     }).outputText, {
         exports, Buffer, AbortController, process: { env },
         require(name) {
             if (name.endsWith('builder-config')) return { projectTempDir: 'project-temp' };
-            if (name.endsWith('/transport')) return {
-                createTransport: opts => { assert.equal(opts.accessToken, 'fresh-token'); return transport; },
+            if (name.endsWith('/api')) return {
+                normalizeApiOptions: opts => { assert.equal(opts.accessToken, 'fresh-token'); return opts; },
+                tokenIdentity: token => { assert.equal(token, 'fresh-token'); return 'account'; },
                 decimalId: value => { if (typeof value !== 'string') throw new Error('invalid id'); return value; },
-                api: async (_transport, endpoint, body) => { requests.push({ endpoint, body }); return {}; },
+                api: async (_options, endpoint, body) => { requests.push({ endpoint, body }); return {}; },
             };
             if (name.endsWith('/material')) return {
                 parseContext: () => ({ context: { code_version: '9007199254740993' }, key: key = Buffer.alloc(32, 1) }),
@@ -55,7 +55,7 @@ test('build owns context, strips token, freezes reference and preserves Bridge U
     a.hooks.cleanup(t);
 });
 
-test('build-owned upload stage receives in-memory transport without persisting credentials', async () => {
+test('build-owned upload stage receives in-memory credentials without persisting credentials', async () => {
     const a = adapter(), build = task(), stage = task(), p = options();
     await a.hooks.begin(build, p); await a.hooks.freeze(build, 'output', p);
     await a.hooks.upload(stage, p);

@@ -1,5 +1,7 @@
 const assert = require('node:assert/strict');
-const { test } = require('node:test');
+const { test, afterEach } = require('node:test');
+const originalFetch = global.fetch;
+afterEach(() => { global.fetch = originalFetch; });
 const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
@@ -7,10 +9,10 @@ const { createDecipheriv, createHash } = require('node:crypto');
 require('ts-node').register({ transpileOnly: true });
 const { prepare, parseContext, recordDir, save } = require('../../src/core/builder/platforms/web-common/v2/material.ts');
 const { uploadPrepared, readPartBuffer } = require('../../src/core/builder/platforms/web-common/v2/upload.ts');
-const { api, createTransport, setPinkTransportFactory, decimalId, ProtocolError, UploadHttpError } = require('../../src/core/builder/platforms/web-common/v2/transport.ts');
+const { api, normalizeApiOptions, tokenIdentity, requestOpenPaasApi, decimalId, ProtocolError, UploadHttpError } = require('../../src/core/builder/platforms/web-common/v2/api.ts');
 const { crc_64_xz } = require('js-crc/models');
 const JsZip = require('jszip');
-const binding = { identity: 'account-1', baseUrl: 'https://pink.example', gameId: '9007199254740993', version: '1.0', token: 'ab'.repeat(32), entryPath: 'index.html' };
+const binding = { identity: tokenIdentity('test'), baseUrl: 'https://pink.example', gameId: '9007199254740993', version: '1.0', token: 'ab'.repeat(32), entryPath: 'index.html' };
 const context = { code_version: '9007199254740994', policy_version: '1', max_file_size_bytes: 1e6,
     upload_config: { chunk_size: 64, chunk_threshold: 1e6 }, multipart_checksum: 'CRC64_ECMA' };
 const now = Date.parse('2026-12-31T00:00:00Z');
@@ -43,7 +45,18 @@ function status(state = 'WAIT_UPLOAD') {
         ...(state === 'SUCCEEDED' ? { result: { package_id: '456', game_id: binding.gameId, type: 'web-mobile', version: binding.version, code_version: context.code_version } } : {}) };
 }
 const deps = { now: () => now, sleep: async () => {} };
-function transport(fn) { return { identity: binding.identity, request: async (p, b, s) => ({ ret_code: 0, data: await fn(p.split('/direct')[1], b, s) }) }; }
+function mockApi(fn) {
+    const fallback = global.fetch;
+    global.fetch = async (url, init) => {
+        if (!String(url).startsWith(binding.baseUrl + '/')) return fallback(url, init);
+        const data = await fn(String(url).split('/direct')[1], JSON.parse(init.body), init.signal);
+        return { ok: true, status: 200, json: async () => ({ ret_code: 0, data }) };
+    };
+    return normalizeApiOptions({ baseUrl: binding.baseUrl, accessToken: 'test' });
+}
+function request(options, path, body, signal) {
+    return requestOpenPaasApi(options.baseUrl, options.accessToken, path, body, signal);
+}
 
 test('AES-256-GCM layout, ZIP exclusions, key wipe and ZIP-size boundary', async t => {
     const f = await fixture(t);
@@ -74,7 +87,7 @@ test('whole upload lost PUT and complete replies reconcile without replaying byt
     const f = await fixture(t);
     let complete = false, puts = 0;
     const calls = [];
-    const tr = transport(async (endpoint, body) => {
+    const tr = mockApi(async (endpoint, body) => {
         calls.push(endpoint);
         if (endpoint === '/upload-url') { assert.deepEqual(body, f.record.request); return signature(f.record); }
         assert.deepEqual(body, { upload_package_id: '123' });
@@ -94,7 +107,7 @@ test('multipart refresh only missing parts, lost reply reconciles and accepted s
     const uploaded = new Set([1]);
     const puts = [], refreshes = [];
     let completed = false, acceptedPolls = 0;
-    const tr = transport(async (endpoint, body) => {
+    const tr = mockApi(async (endpoint, body) => {
         if (endpoint === '/upload-url') return signature(f.record, 1000);
         if (endpoint === '/status') return status(completed ? (++acceptedPolls === 1 ? 'PROCESSING' : 'SUCCEEDED') : 'WAIT_UPLOAD');
         if (endpoint === '/part/progress') return { upload_package_id: '123', state: 1, part_count: f.record.request.file.parts.length,
@@ -116,7 +129,7 @@ test('multipart refresh only missing parts, lost reply reconciles and accepted s
 
 test('unknown first-sign outcome is persisted and never automatically replayed', async t => {
     const f = await fixture(t); let calls = 0;
-    const tr = transport(() => { calls++; throw new Error('network'); });
+    const tr = mockApi(() => { calls++; throw new Error('network'); });
     await assert.rejects(uploadPrepared(f.base, f.record.buildId, tr, binding, new AbortController().signal, deps));
     await assert.rejects(uploadPrepared(f.base, f.record.buildId, tr, binding, new AbortController().signal, deps), /outcome unknown/);
     assert.equal(calls, 1);
@@ -124,7 +137,7 @@ test('unknown first-sign outcome is persisted and never automatically replayed',
 
 test('explicit initial rate limit permits bounded replay with identical material', async t => {
     const f = await fixture(t); let initial = 0, done = false;
-    const tr = transport((p, body) => {
+    const tr = mockApi((p, body) => {
         if (p === '/upload-url') { assert.deepEqual(body, f.record.request); if (++initial === 1) throw new ProtocolError(48014, { retry_after_ms: 1000 }); return signature(f.record); }
         if (p === '/status') return status(done ? 'SUCCEEDED' : 'WAIT_UPLOAD');
         if (p === '/complete') { done = true; return status('CONFIRMING'); }
@@ -139,10 +152,10 @@ test('resume begins with status, missing ciphertext integrity/identity prevents 
     Object.assign(r, { uploadId: '123', uploadDeadline: iso(60000), confirmDeadline: iso(120000) });
     await save(f.dir, r);
     const calls = [];
-    const tr = transport(p => { calls.push(p); return status('SUCCEEDED'); });
+    const tr = mockApi(p => { calls.push(p); return status('SUCCEEDED'); });
     await uploadPrepared(f.base, r.buildId, tr, binding, new AbortController().signal, deps);
     assert.deepEqual(calls, ['/status']);
-    await assert.rejects(uploadPrepared(f.base, r.buildId, { ...tr, identity: 'different' }, binding, new AbortController().signal, deps), /does not match/);
+    await assert.rejects(uploadPrepared(f.base, r.buildId, { ...tr, accessToken: 'different' }, binding, new AbortController().signal, deps), /does not match/);
     await fs.appendFile(path.join(f.dir, 'package.bin'), 'changed');
     await assert.rejects(uploadPrepared(f.base, r.buildId, tr, binding, new AbortController().signal, deps), /ciphertext/);
     assert.equal(calls.length, 1);
@@ -153,7 +166,7 @@ test('expired upload window permits multipart reconciliation/complete but no mis
         const f = await fixture(t, true);
         Object.assign(f.record, { uploadId: '123', uploadDeadline: iso(-1000), confirmDeadline: iso(120000) });
         await save(f.dir, f.record); let done = false;
-        const tr = transport(p => {
+        const tr = mockApi(p => {
             if (p === '/status') return status(done ? 'SUCCEEDED' : 'WAIT_UPLOAD');
             if (p === '/part/progress') return { upload_package_id: '123', state: 1, part_count: f.record.request.file.parts.length,
                 missing_parts: missing ? [1] : [], uploaded_parts: f.record.request.file.parts.filter(p => !missing || p.part_number !== 1).map(p => ({ part_number: p.part_number, etag: 'ok' })) };
@@ -168,7 +181,7 @@ test('expired upload window permits multipart reconciliation/complete but no mis
 test('403 before URL expiry stops without refresh loop; cancellation prevents complete', async t => {
     for (const cancel of [false, true]) {
         const f = await fixture(t); const controller = new AbortController(); const calls = [];
-        const tr = transport(p => { calls.push(p); if (p === '/upload-url') return signature(f.record); return status(); });
+        const tr = mockApi(p => { calls.push(p); if (p === '/upload-url') return signature(f.record); return status(); });
         await assert.rejects(uploadPrepared(f.base, f.record.buildId, tr, binding, controller.signal, { ...deps, put: async () => {
             if (cancel) controller.abort(); else throw new ProtocolError(403);
         } }));
@@ -180,32 +193,32 @@ test('terminal registration unknown stops; mismatched success is rejected', asyn
     for (const invalidSuccess of [false, true]) {
         const f = await fixture(t); Object.assign(f.record, { uploadId: '123' }); await save(f.dir, f.record);
         let calls = 0;
-        const tr = transport(() => { calls++; const s = status(invalidSuccess ? 'SUCCEEDED' : 'REGISTRATION_UNKNOWN'); if (invalidSuccess) s.result.game_id = '999'; return s; });
+        const tr = mockApi(() => { calls++; const s = status(invalidSuccess ? 'SUCCEEDED' : 'REGISTRATION_UNKNOWN'); if (invalidSuccess) s.result.game_id = '999'; return s; });
         await assert.rejects(uploadPrepared(f.base, f.record.buildId, tr, binding, new AbortController().signal, deps), invalidSuccess ? /binding mismatch/ : /REGISTRATION_UNKNOWN/);
         assert.equal(calls, 1);
     }
 });
 
-test('transport adapter is required for enforced encryption; plain transport never follows redirects', async () => {
-    assert.throws(() => createTransport({ baseUrl: binding.baseUrl, accessToken: 'test', requireEncryption: true }), /adapter/);
-    const tr = { identity: 'stable-account', request: async () => ({ ret_code: 0, data: {} }) };
-    setPinkTransportFactory(() => tr);
-    try { assert.equal(createTransport({ baseUrl: binding.baseUrl, accessToken: '', requireEncryption: true }), tr); }
-    finally { setPinkTransportFactory(); }
-    const original = global.fetch;
+test('API options validate HTTPS and token; direct HTTP request preserves headers', async () => {
+    for (const baseUrl of ['http://pink.example', 'https://user:pass@pink.example', 'https://pink.example?token=x']) {
+        assert.throws(() => normalizeApiOptions({ baseUrl, accessToken: 'test' }), /HTTPS/);
+    }
+    assert.throws(() => normalizeApiOptions({ baseUrl: binding.baseUrl, accessToken: ' ' }), /Missing Pink/);
+    const options = normalizeApiOptions({ baseUrl: ' https://pink.example/ ', accessToken: ' test ' });
+    assert.deepEqual(options, { baseUrl: binding.baseUrl, accessToken: 'test' });
+    assert.equal(tokenIdentity(' test '), binding.identity);
     global.fetch = async (_url, init) => {
         assert.equal(init.method, 'POST'); assert.equal(init.redirect, 'manual'); assert.equal(init.headers['x-sud-at'], 'test');
         assert.equal(init.headers['Content-Type'], 'application/json');
         assert.equal(init.headers['x-sud-encrypt-request'], 'true'); return { status: 428, ok: false };
     };
-    try { await assert.rejects(createTransport({ baseUrl: binding.baseUrl, accessToken: ' test ' }).request('/context', {}, new AbortController().signal), error => error instanceof UploadHttpError && error.status === 428); }
-    finally { global.fetch = original; }
+    await assert.rejects(request(options, '/context', {}, new AbortController().signal), error => error instanceof UploadHttpError && error.status === 428);
 });
 
 test('empty refresh response reconciles again instead of using superseded signatures', async t => {
     const f = await fixture(t, true);
     let refreshed = false, done = false, progressCalls = 0;
-    const tr = transport((endpoint, body) => {
+    const tr = mockApi((endpoint, body) => {
         if (endpoint === '/upload-url') return signature(f.record, 1000);
         if (endpoint === '/status') return status(done ? 'SUCCEEDED' : 'WAIT_UPLOAD');
         if (endpoint === '/part/progress') { progressCalls++; return {
@@ -241,7 +254,7 @@ test('buffered multipart PUT sends exact encrypted byte ranges and only signed h
         assert.deepEqual(received, bytes.subarray((n - 1) * f.record.chunkSize, n * f.record.chunkSize));
         uploaded.add(n); return { ok: true, body: { cancel: async () => {} } };
     };
-    const tr = transport(p => {
+    const tr = mockApi(p => {
         if (p === '/upload-url') {
             const signed = signature(f.record);
             for (const part of signed.part_urls) {
@@ -269,7 +282,7 @@ for (const mode of ['success', 'failure', 'cancel', 'deadline']) {
         const controller = new AbortController();
         let active = 0, maximum = 0, done = false, clock = now, notify;
         const threeStarted = new Promise(resolve => { notify = resolve; });
-        const tr = transport(p => {
+        const tr = mockApi(p => {
             assert.equal(active, 0, `${p} raced with a PUT`);
             calls.push(p);
             if (p === '/upload-url') return signature(f.record);
@@ -341,7 +354,7 @@ test('asynchronous part reader handles ranges, EOF and cancellation', async t =>
 
 test('exclusive lock and accepted-state regression prevent additional uploads', async t => {
     const f = await fixture(t); let calls = 0;
-    const tr = transport(() => { calls++; return status(); });
+    const tr = mockApi(() => { calls++; return status(); });
     const lock = path.join(f.dir, 'upload.lock');
     await fs.writeFile(lock, 'another uploader');
     await assert.rejects(uploadPrepared(f.base, f.record.buildId, tr, binding, new AbortController().signal, deps), /locked/);
@@ -361,14 +374,14 @@ test('Pink redirect is rejected before parsing response or following Location', 
         return { status: 302, ok: false, json: () => assert.fail('redirect body must not be parsed') };
     };
     try {
-        await assert.rejects(createTransport({ baseUrl: binding.baseUrl, accessToken: 'test' }).request('/context', {}, new AbortController().signal), /redirected/);
+        await assert.rejects(request(normalizeApiOptions({ baseUrl: binding.baseUrl, accessToken: 'test' }), '/context', {}, new AbortController().signal), /redirected/);
         assert.equal(calls, 1);
     } finally { global.fetch = original; }
 });
 
 test('default request uses SUDV2-style JSON POST and checks HTTP then business envelope', async () => {
     const original = global.fetch;
-    const client = createTransport({ baseUrl: binding.baseUrl, accessToken: 'test' });
+    const client = normalizeApiOptions({ baseUrl: binding.baseUrl, accessToken: 'test' });
     const controller = new AbortController();
     let calls = 0;
     try {
@@ -388,10 +401,10 @@ test('default request uses SUDV2-style JSON POST and checks HTTP then business e
             assert.equal(calls, 1);
         }
         global.fetch = async () => ({ ok: true, status: 200, json: async () => ({ ret_code: 48012, ret_msg: 'sensitive server detail', data: { retry_after_ms: 8000 } }) });
-        await assert.rejects(client.request('/context', {}, controller.signal), e => e instanceof ProtocolError && e.code === 48012 && e.data.retry_after_ms === 8000 && !e.message.includes('sensitive'));
+        await assert.rejects(request(client, '/context', {}, controller.signal), e => e instanceof ProtocolError && e.code === 48012 && e.data.retry_after_ms === 8000 && !e.message.includes('sensitive'));
         global.fetch = async () => ({ ok: true, status: 200, json: async () => ({ data: {} }) });
-        await assert.rejects(client.request('/context', {}, controller.signal), /ret_code/);
+        await assert.rejects(request(client, '/context', {}, controller.signal), /ret_code/);
         global.fetch = async () => ({ ok: true, status: 200, json: async () => { throw new SyntaxError('sensitive response'); } });
-        await assert.rejects(client.request('/context', {}, controller.signal), /Invalid Web V2 JSON/);
+        await assert.rejects(request(client, '/context', {}, controller.signal), /Invalid Web V2 JSON/);
     } finally { global.fetch = original; }
 });

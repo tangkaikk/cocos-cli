@@ -8,11 +8,10 @@
 
 ### 实现位置
 
-- `src/core/builder/platforms/web-common/v2/transport.ts`：HTTPS JSON、业务响应解析、会话加密 transport 扩展点。
+- `src/core/builder/platforms/web-common/v2/api.ts`：通过 `requestOpenPaasApi` / `fetch` 发送 HTTPS JSON、解析业务响应及校验请求凭据。
 - `src/core/builder/platforms/web-common/v2/material.ts`：流式 ZIP、大小限制、AES-256-GCM、COS CRC64/MD5、原子记录保存。
 - `src/core/builder/platforms/web-common/v2/upload.ts`：首签、COS PUT、缺片对账与补签、complete/status、恢复及跨进程互斥。
 - `src/core/builder/platforms/web-mobile/src/upload-v2.ts`：构建生命周期、内存密钥、取消信号与平台上传入口。
-- `src/lib/builder/builder.ts`：公开 `setWebUploadTransport()`，供执行构建的宿主进程注册通信适配器。
 
 ### 构建和上传
 
@@ -32,39 +31,28 @@
 
 并发上限当前固定为 3，未暴露配置项。已通过并发上限、失败后缺片重试、取消、截止时间、实际 Buffer 字节范围和 EOF 测试；实际网络吞吐量及内存峰值仍需服务端联调测量。
 
-### 请求方式与通信适配器
+### 请求方式
 
-V2 六个接口都是 `POST` JSON，公共前缀 `/api/game/web/package/v2/direct`。默认 transport 参考 `cocos-pal-sudv2` 使用以下请求头，手动拒绝重定向，不隐式重放请求：
+V2 六个接口都是 `POST` JSON，公共前缀 `/api/game/web/package/v2/direct`。参考 `cocos-pal-sudv2` 使用以下请求头，手动拒绝重定向，不隐式重放请求：
 
 | 请求头 | 取值规则 |
 | --- | --- |
 | `Content-Type` | 固定 `application/json` |
 | `x-sud-at` | `options.accessToken` → `OPENPAAS_ACCESS_TOKEN` → `SUD_ACCESS_TOKEN`，选择后转字符串并 trim；缺失报错 |
 | `x-sud-encrypt-request` | 固定字符串 `'true'`，与 SUDV2 兼容；不代表已执行会话握手 |
-| `x-sud-key-id` / `x-sud-device-id` | 默认 transport 不伪造，由注册的 Pink 会话适配器负责 |
+| `x-sud-key-id` / `x-sud-device-id` | 当前实现不发送；未实现会话握手 |
 
 API 地址同样遵循 SUDV2：`options.uploadBaseUrl` → `OPENPAAS_UPLOAD_BASE_URL`；没有有效自定义地址时按 `options.uploadEnv` → `OPENPAAS_UPLOAD_ENV` → `SUD_UPLOAD_ENV` → `prod` 选择 dev/fat/prod 地址。自定义地址 trim 并移除尾部斜杠，同时保留 Web V2 的 HTTPS 校验。
 
 COS 使用签名返回的 HTTPS URL 执行 PUT，不携带 Pink 登录令牌或 `x-sud-encrypt-request`。`Content-MD5`、`Content-Type` 等签名头使用服务端返回值，不以本地摘要覆盖；数值头按 SUDV2 转为字符串。流式上传需要的 `Content-Length` 按实际字节范围补充；若签名已给出该头，则验证长度一致并避免大小写重复。
 
-默认请求统一使用 `requestOpenPaasApi`：`api` → `transport.request`（兼容包装）→ `requestOpenPaasApi` → `fetch`。`requestOpenPaasApi` 直接接收业务对象，统一负责 JSON 序列化、Content-Type、鉴权头、拒绝重定向、HTTP 状态、JSON 解析和 `ret_code` 检查；`api` 返回业务 `data`。不再保留 `postJsonEnvelope` 中间层，普通请求不需要宿主另外实现 transport。
+请求链路统一为 `api` → `requestOpenPaasApi` → `fetch`。`requestOpenPaasApi` 直接接收业务对象，统一负责 JSON 序列化、Content-Type、鉴权头、拒绝重定向、HTTP 状态、JSON 解析和 `ret_code` 检查；`api` 返回业务 `data`。已移除 transport 抽象、工厂注册接口及相关公开类型，不再需要宿主注入请求实现。
 
 HTTP 错误保留状态码和 `Retry-After`，业务错误保留 `ret_code` 及恢复需要的 `data`，不把响应正文直接写入异常日志。与 SP 不同，Web V2 首签结果不明时不能重放，因此不复制 SUDV2 的通用 POST 自动重试；重试由上传状态机按端点和当前状态决定。
 
-需要会话加密的环境设置 `requireSessionEncryption: true`，并在**实际执行 builder hooks 的进程**调用 `await builder.setWebUploadTransport(factory)`。factory 接收 `{ baseUrl, accessToken, requireEncryption }`，返回：
+已移除 `setWebUploadTransport`、`PinkTransport`、`PinkTransportFactory`、`TransportOptions` 和 `requireSessionEncryption` 配置。当前通过 HTTPS 发送 JSON，不提供会话握手或报文加密扩展接口。收到 HTTP 400/428 时保留对应 HTTP 错误，不自动降级或重放。`x-sud-encrypt-request: true` 不等于完成会话握手；包 `secret` 只用于包加密。强制会话加密环境仍需补齐正式通信实现后联调。
 
-```ts
-interface PinkTransport {
-    identity: string;
-    request(path: string, body: unknown, signal: AbortSignal): Promise<unknown>;
-}
-```
-
-`identity` 必须来自宿主已认证账号，且跨令牌刷新保持稳定。`request` 负责现有 Pink 会话握手、`x-sud-key-id` / `x-sud-device-id`、请求封装和响应解封，返回解封后的 `{ ret_code, ret_msg, data }`。必须遵守取消信号，不得自行重放 `/context`、`/upload-url` 或 `/complete`。接口未提供握手及报文加密的完整实现，本仓库不猜测这些算法。
-
-未注册加密适配器且要求会话加密时直接报错。普通请求收到 HTTP 400/428 时保留对应 HTTP 错误，不把所有 400 归因为握手问题，不自动降级或重放；需要会话恢复时由宿主通信实现处理。`x-sud-encrypt-request: true` 不等于完成会话握手。包 `secret` 只用于包加密。
-
-默认 transport 用令牌指纹作保守身份隔离，不持久化令牌。它不能证明刷新后的令牌属于同一账号，因此令牌变化后拒绝恢复；需要跨刷新恢复的宿主应提供上述稳定账号适配器。构建自动接续的上传阶段通过内存传递 transport，生命周期结束即释放。
+请求凭据只有 `baseUrl` 和 `accessToken`，不包含可替换的 request 方法。记录使用令牌 SHA-256 指纹作保守身份隔离，不持久化原始令牌；令牌变化后拒绝恢复。构建自动接续的上传阶段通过内存传递凭据，生命周期结束即释放。
 
 `/api/game/web/package/bridge` 的 GET 逻辑及调用方保持现状，不迁移到 V2，也不由上传恢复流程再次调用。
 
@@ -80,13 +68,11 @@ interface PinkTransport {
 
 ### 验证
 
-自动测试入口：`node --test workflow/test/web-upload-v2.test.cjs workflow/test/web-mobile-restore.test.cjs`。覆盖 ZIP 阈值、加密布局、CRC64、整包/分片、缺片补签、回执丢失、首签重放防护、账号绑定、截止时间、取消与构建阶段 transport 交接。
+自动测试入口：`node --test workflow/test/web-upload-v2.test.cjs workflow/test/web-mobile-restore.test.cjs`。覆盖 ZIP 阈值、加密布局、CRC64、整包/分片、缺片补签、回执丢失、首签重放防护、令牌指纹绑定、截止时间、取消与构建阶段内存凭据交接。
 
-初版验证结果：18 项专项测试及 `npm run build` 通过（13 项声明测试，更新 1 项 builder 声明快照）。请求头与 SUDV2 对齐后，专项测试增加到 20 项，并重新执行 TypeScript 编译和声明生成/快照校验。新增公开 transport API 和 `uploadBaseUrl` 的类型快照随代码提交。
+移除请求抽象后，26 项专项测试通过；API 测试直接模拟 fetch，覆盖请求头、HTTP/业务错误分层、Retry-After、JSON 格式及请求不自动重放。TypeScript 编译通过，公开声明同步移除注册接口及相关类型。
 
-请求函数结构进一步与 SUDV2 对齐后，21 项专项测试通过，新增 HTTP/业务错误分层、Retry-After、JSON 格式及请求不自动重放的覆盖；TypeScript 编译通过。
-
-仍需真实环境验证：Pink 握手适配器、COS 签名头与 CRC64 对账、九态自动登记及 PinK UI 的状态呈现。测试不向真实服务端创建/登记游戏包。
+仍需真实环境验证：Pink 请求鉴权及会话要求、COS 签名头与 CRC64 对账、九态自动登记及 PinK UI 的状态呈现。测试不向真实服务端创建/登记游戏包。
 
 ## 1. 依据、范围与上线条件
 
@@ -98,7 +84,7 @@ interface PinkTransport {
 - 协议明确提示服务端相关分支仍可能返回七态。正式发布以九态协议为准，不能仅凭接口路径存在就认定环境已升级。
 - 登记成功不等于审核通过或正式发布；本期不实现上架/正式发布，也不增加手动登记 API。
 
-交付前必须确认三项依赖：业务通信适配器支持 Pink 会话加密；服务端六接口及九态已部署并开启自动登记；PinK 能区分“停止本地操作”和“服务端任务取消”。这三项均需联调，不能用本地 mock 通过代替。
+交付前必须确认三项依赖：Pink 环境接受当前 JSON 请求鉴权方式（若强制会话加密，需补齐正式实现）；服务端六接口及九态已部署并开启自动登记；PinK 能区分“停止本地操作”和“服务端任务取消”。这三项均需联调，不能用本地 mock 通过代替。
 
 ## 2. 当前实现与目标差异
 
@@ -127,7 +113,7 @@ interface PinkTransport {
 | 文件/模块 | 具体职责与交付内容 |
 | --- | --- |
 | `types.ts`（新增） | 六接口的精确请求/响应类型、正整数 ID 字符串、签名模式、九态快照、错误动作；对账数字状态单独定义 |
-| `client.ts`（新增） | 通过注入的业务 transport 调用六接口；白名单组装请求；校验 HTTP、`ret_code`、返回结构；不自动重放首签 |
+| `api.ts`（已实现） | 通过 requestOpenPaasApi/fetch 调用六接口；校验 HTTP、`ret_code`、返回结构；不自动重放首签 |
 | `package.ts`（新增） | ZIP 目录校验、流式加密、完整文件和分片摘要、冻结分片清单；只使用既有可靠密码库和 Node crypto |
 | `runtime.ts`（新增） | 构建任务内存上下文；按任务实例隔离密钥，防止并发/联合构建串号；完成、失败、取消统一释放 |
 | `store.ts`（新增） | 原子保存准备记录/任务 ID/快照；校验账号、环境和产物绑定；单任务互斥与恢复读取 |
@@ -206,7 +192,7 @@ sequenceDiagram
 以上统一 POST/JSON 约定仅适用于 V2 六接口，不适用于既有 Bridge 接口。
 
 - 继续调用 `GET /api/game/web/package/bridge`，业务域名、环境选择和访问令牌沿用既有解析逻辑。
-- 保留既有请求头 `x-sud-at`、`x-sud-encrypt-request: true`，不套用 V2 六接口的 POST 请求体或改为 `/v2/direct` 路径。此处仅描述 Bridge 的现有行为，不代表 V2 会话加密 transport 已完成。
+- 保留既有请求头 `x-sud-at`、`x-sud-encrypt-request: true`，不套用 V2 六接口的 POST 请求体或改为 `/v2/direct` 路径。此处仅描述 Bridge 的现有行为，不代表 V2 会话握手已完成。
 - 保留 HTTP 状态、JSON 解析、`ret_code` 和非空 `data.link` 的校验及既有错误处理；返回的 link 继续作为 `bridgeLink` 使用。
 - 保留现有调用入口、调用时机以及 HTML 中 token/Bridge 脚本的注入顺序；移除旧 `/api/game/package/context` 取号逻辑时，不连带移除或重写 Bridge 获取逻辑。
 - V2 的 `metadata.web_token_hash` 复用本次最终 HTML 对应 token 的 SHA-256 HEX 值；恢复上传不重新获取/注入 Bridge 或生成 token，不改变已冻结产物。
@@ -219,8 +205,8 @@ sequenceDiagram
 - `policy_version`、`metadata.version`：string。`file_size`、`part_count`、`part_number`：JSON integer。缺失字段不能被当作零或空字符串。
 - MD5 是 32 位 HEX（大小写均可）；CRC64 为 0..18446744073709551615 的十进制字符串，除零外不允许前导零。显式 content_type 为含斜线的 1–128 个可见 ASCII 字符且无空格。
 - 请求使用 `Content-Type: application/json` 与 `x-sud-at`。强制通信加密时复用 Pink 会话协议、`x-sud-key-id`、`x-sud-device-id` 等封装；简单添加 `x-sud-encrypt-request:true` 不代表完成该协议。
-- 客户端分两层：业务 transport 负责鉴权、会话加解包；V2 client 处理解包后的业务 JSON。COS transport 完全独立，不附带登录令牌、设备标识和会话密钥。
-- 当前已读代码未找到可直接调用的完整 Pink 加密 transport。实施第一步确认宿主或共享 SDK 的正式调用方式，定义可注入适配器并验证独立 CLI 场景，不能虚构现有 `pink.*` API。
+- 当前实现直接通过 requestOpenPaasApi/fetch 发送业务 JSON；COS PUT 独立执行，不附带登录令牌、设备标识和会话密钥。
+- 会话握手及报文加密尚未实现，也未保留注入适配器。若目标环境强制要求，需根据正式 SDK/接口合同补齐并验证独立 CLI 场景，不能虚构现有 `pink.*` API。
 - 同一任务恢复必须使用创建任务的账号及环境；登录恢复后先验证账号，不可默默换账号继续操作。
 - 响应先检查 HTTP，再检查 `ret_code`。成功 envelope 为 `{ret_code:0,ret_msg,data}`；失败 `data` 可缺失/null。401、400、428 的处理不能绕过端点重放规则。
 
@@ -388,14 +374,14 @@ sequenceDiagram
 - 不自动探测后降级到旧上传协议；旧任务 ID 不当作 V2 upload_package_id。切换前处理完旧版本在途任务，之后重新取号。
 - Web Mobile 按钮文案由“发布”改为“上传并登记”；提示登记不等于发布。删除手动登记或重复 publish 的关联流程。
 - 面板只管理用户输入与状态，不承担密钥、文件读取和 COS PUT。恢复操作必须由后端服务校验，不相信 UI 提交的任意本地文件路径。
-- 独立 CLI 与 PinK 共用 service/state/store；差异只在凭据和业务 transport 获取方式。当前编辑器 preStageHook 不提供可靠 stageName，不能把取号或首签放在该钩子里。
+- 独立 CLI 与 PinK 共用请求和上传状态逻辑；差异在凭据获取方式。当前编辑器 preStageHook 不提供可靠 stageName，不能把取号或首签放在该钩子里。
 - 联合构建分别绑定 web-mobile/web-desktop/SP，不能复用 codeVersion/密钥/会话。其他目标是否能同时保留开发包需要另按服务端替换规则联调。
 
 ## 10. 实施顺序与验收
 
 | 阶段 | 实施项 | 完成条件 |
 | --- | --- | --- |
-| P0：接入合同 | 确认 transport、账号身份、业务域名、Bridge hash、服务端状态版本与 PinK 展示能力 | 在测试环境完成 context/status 的正确鉴权调用；明确哪些 UI 需宿主配套 |
+| P0：接入合同 | 确认请求鉴权、账号身份、业务域名、Bridge hash、服务端状态版本与 PinK 展示能力 | 在测试环境完成 context/status 的正确鉴权调用；明确哪些 UI 需宿主配套 |
 | P1：构建材料 | 类型、runtime/store、ZIP 校验、加密和摘要、Mobile 构建钩子、脱敏编译配置 | 构建后有可恢复密文与记录，无首签；失败/取消不遗留密钥 |
 | P2：整包链路 | 六接口 client、整包 COS、complete/status、任务结果与文案 | 小包成功得到有效 packageId，退出后可查询原任务 |
 | P3：分片和恢复 | 分片调度、progress/refresh、逐片过期、窗口/重复操作控制 | 中断后只补缺片，无重复建单、无重复累计进度 |
@@ -427,4 +413,4 @@ sequenceDiagram
 
 已有仓库验证命令可继续使用：TypeScript 主工程检查、Mobile view 类型检查和打包、构建阶段/Schema 回归、DTS 生成与兼容性快照。新增 V2 测试使用本地 HTTP stub 和临时目录，真实联调使用专用测试游戏，不将生产上传作为自动测试副作用。
 
-实施交付需记录：服务端版本和九态支持情况、独立 CLI/PinK 各自使用的 transport、整包及分片真实回执、恢复与取消结果，以及仍需宿主处理的 UI 能力。上述未验证项应明确列为限制，不能用“构建通过”概括为全链路完成。
+实施交付需记录：服务端版本和九态支持情况、独立 CLI/PinK 的请求鉴权结果、整包及分片真实回执、恢复与取消结果，以及仍需宿主处理的 UI 能力。上述未验证项应明确列为限制，不能用“构建通过”概括为全链路完成。
