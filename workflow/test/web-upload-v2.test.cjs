@@ -8,7 +8,7 @@ const path = require('node:path');
 const { createDecipheriv, createHash } = require('node:crypto');
 require('ts-node').register({ transpileOnly: true });
 const { prepare, parseContext, recordDir, save } = require('../../src/core/builder/platforms/web-common/v2/material.ts');
-const { uploadPrepared, readPartBuffer } = require('../../src/core/builder/platforms/web-common/v2/upload.ts');
+const { uploadPrepared, readPartBuffer } = require('../../src/core/builder/platforms/web-common/upload.ts');
 const { api, normalizeApiOptions, tokenIdentity, requestOpenPaasApi, decimalId, ProtocolError, UploadHttpError } = require('../../src/core/builder/platforms/web-common/v2/api.ts');
 const { crc_64_xz } = require('js-crc/models');
 const JsZip = require('jszip');

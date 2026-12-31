@@ -3,7 +3,7 @@ import { IOptions } from './type';
 import builderConfig from '../../../share/builder-config';
 import { api, normalizeApiOptions, decimalId, ApiOptions, tokenIdentity } from '../../web-common/v2/api';
 import { Context, parseContext, prepare } from '../../web-common/v2/material';
-import { uploadPrepared, UploadStateError } from '../../web-common/v2/upload';
+import { uploadPrepared, UploadStateError } from '../../web-common/upload';
 
 interface Task { break?: (...args: any[]) => any; buildExitRes: { custom: Record<string, any> } }
 interface Runtime { controller: AbortController; apiOptions: ApiOptions; baseUrl: string; context?: Context; key?: Buffer; buildId?: string; restore: () => void }

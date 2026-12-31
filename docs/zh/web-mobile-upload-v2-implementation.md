@@ -10,7 +10,7 @@
 
 - `src/core/builder/platforms/web-common/v2/api.ts`：通过 `requestOpenPaasApi` / `fetch` 发送 HTTPS JSON、解析业务响应及校验请求凭据。
 - `src/core/builder/platforms/web-common/v2/material.ts`：流式 ZIP、大小限制、AES-256-GCM、COS CRC64/MD5、原子记录保存。
-- `src/core/builder/platforms/web-common/v2/upload.ts`：首签、COS PUT、缺片对账与补签、complete/status、恢复及跨进程互斥。
+- `src/core/builder/platforms/web-common/upload.ts`：V2 首签、COS PUT、缺片对账与补签、complete/status、恢复及跨进程互斥。已替换无平台依赖的旧上传实现，原 `v2/upload.ts` 已移除；API 和材料准备仍在 `v2/api.ts`、`v2/material.ts`。
 - `src/core/builder/platforms/web-mobile/src/upload-v2.ts`：构建生命周期、内存密钥、取消信号与平台上传入口。
 
 ### 构建和上传
@@ -124,7 +124,7 @@ HTTP 错误保留状态码和 `Retry-After`，业务错误保留 `ret_code` 及�
 | `web-mobile/src/view/build-config-host.ts`（修改） | 移除旧取号调用；准备运行期凭据/环境；不在任意 `preStageHook` 中取号或加密 |
 | `web-mobile/src/view/build-config.tsx`（修改） | 游戏选择去副作用；展示记录、进度、终态、恢复操作；支持过期响应丢弃 |
 | `web-mobile/src/config.ts`、`src/type.ts`、`i18n/{en,zh}.js`（修改） | 配置及文案迁移；公开类型同步；移除旧包密钥校验，不影响脚本加密选项 |
-| `web-common/upload.ts`（修改或保留） | 可保留 legacy 导出供旧平台使用；Mobile hooks 直接调用新服务，禁止发生错误后自动回退旧接口 |
+| `web-common/upload.ts`（已替换） | 统一承载 V2 上传状态机；Mobile 通过 upload-v2.ts 调用。旧实现已移除，其他平台未依赖旧上传入口，不保留自动回退 |
 | `web-common/utils.ts`（小范围修改） | 允许取得本次注入后的 token hash，确保只对最终 HTML 对应的 token 计算；兼容旧调用者 |
 | `src/core/builder/worker/builder/index.ts`、`manager/task-base.ts`（按需要修改） | 验证生命周期清理和编译配置序列化边界；仅在现有钩子不能保证 finally 清理时补最小通用机制 |
 | `packages/cocos-cli-types/__tests__/__snapshots__/dts-snapshot.test.ts.snap` | 生成公开类型后审阅快照，只接受本次接口变化 |

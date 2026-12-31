@@ -1,482 +1,306 @@
-import { createCipheriv, createHash, randomBytes } from 'crypto';
-import { basename, dirname, join, relative } from 'path';
-import JsZip from 'jszip';
-import {
-    existsSync,
-    outputFileSync,
-    readFileSync,
-    readdirSync,
-    statSync,
-} from 'fs-extra';
-import { IBuildStageTask, IInternalBuildOptions } from '../../@types/protected';
+import { promises as fs, createReadStream } from 'fs';
+import { join } from 'path';
+import { setTimeout as delay } from 'timers/promises';
+import { api, deadline, decimalId, object, ApiOptions, tokenIdentity, normalizeApiOptions, ProtocolError } from './v2/api';
+import { digest, RecordData, recordDir, save } from './v2/material';
 
-export type UploadEnv = 'dev' | 'fat' | 'prod';
-
-export interface IWebUploadOptions {
-    appid?: string;
-    app_id?: string;
-    versionName?: string;
-    accessToken?: string;
-    uploadEnv?: UploadEnv;
-    codeVersion?: string | number | null;
-    encryptKey?: string;
-    bridgeBuildToken?: string;
-    entryPath?: string;
+interface Credential { upload_url: string; upload_headers: Record<string, string>; url_expires_at: string }
+export interface UploadDependencies {
+    put?: typeof put;
+    sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
+    now?: () => number;
 }
+const TERMINAL = ['UPLOAD_FAILED', 'PROCESSING_FAILED', 'REGISTRATION_FAILED', 'REGISTRATION_UNKNOWN', 'CANCELLED'];
+const ACCEPTED = ['CONFIRMING', 'PROCESSING'];
+const PART_UPLOAD_CONCURRENCY = 3;
+class PutDeferred extends Error {}
 
-export type IWebUploadTaskOption = IInternalBuildOptions;
-
-interface OpenPaasResponse<T = unknown> {
-    ret_code: number;
-    ret_msg: string;
-    data: T;
-}
-
-interface UploadMainPackageResponse {
-    package_id: string;
-}
-
-interface WebUploadPackageInfo {
-    packagePath: string;
-    sourcePackagePath: string;
-    md5: string;
-    secret: string;
-}
-
-type BuildStageTaskWithProgress = IBuildStageTask & {
-    updateProcess?: (message: string, increment?: number) => void;
-    break?: (reason: string) => void;
-};
-
-class UploadHttpError extends Error {
-    constructor(message: string, public readonly status: number, public readonly retryAfter: string | null) {
-        super(message);
+export class UploadStateError extends Error {
+    constructor(public readonly state: string, public readonly uploadId: string, code: unknown) {
+        super(`Web V2 ${state} (${typeof code === 'string' ? code.replace(/[^A-Z0-9_]/g, '') : 'no code'}); retain upload ID ${uploadId}`);
     }
 }
 
-const UPLOAD_STAGE_PROGRESS_WEIGHT = 0.2;
-const MAX_UPLOAD_RETRIES = 5;
-const WEB_PACKAGE_UPLOAD_API = '/api/game/web/package/upload';
-const AES_128_GCM_KEY_BYTES = 16;
-const AES_GCM_IV_BYTES = 12;
-const UPLOAD_BASE_URLS: Record<UploadEnv, string> = {
-    dev: 'https://dev-agent-api.s00.tech',
-    fat: 'https://fat-agent-api.s00.tech',
-    prod: 'https://cn-000-agent-api.s01.tech',
-};
-
-export async function onBeforeUpload(platform: string, root: string, options: IWebUploadTaskOption) {
-    console.log(`[web-upload] onBeforeUpload: platform=${platform}, root=${root} options=${JSON.stringify(options)}`);
-    const packageOptions = getPackageOptions(platform, options);
-    if (!existsSync(root)) {
-        throw new Error(`Upload root does not exist: ${root}`);
+function credential(raw: unknown): Credential {
+    const value = object(raw);
+    const url = new URL(value.upload_url);
+    if (url.protocol !== 'https:' || url.username || url.password) throw new Error('Invalid COS HTTPS URL');
+    deadline(value.url_expires_at);
+    const headers: Record<string, string> = {};
+    for (const [name, val] of Object.entries(object(value.upload_headers))) {
+        if ((typeof val !== 'string' && !(typeof val === 'number' && Number.isFinite(val)))
+            || /^x-sud-|^cookie$|^proxy-/i.test(name)) throw new Error('Invalid COS signed headers');
+        headers[name] = String(val);
     }
-    if (!resolveGameId(packageOptions)) {
-        throw new Error('Missing appid, cannot upload web package');
-    }
-    if (!packageOptions.versionName) {
-        throw new Error('Missing versionName, cannot upload web package');
-    }
-    if (!normalizeCodeVersion(packageOptions.codeVersion ?? process.env.OPENPAAS_CODE_VERSION)) {
-        throw new Error('Missing codeVersion, cannot upload web package');
-    }
-    if (!resolveBridgeBuildToken(packageOptions)) {
-        throw new Error('Missing bridgeBuildToken, cannot upload web package');
-    }
+    return { upload_url: value.upload_url, upload_headers: headers, url_expires_at: value.url_expires_at };
 }
 
-export async function upload(task: IBuildStageTask, platform: string, root: string, options: IWebUploadTaskOption) {
-    const packageOptions = getPackageOptions(platform, options);
-    const gameId = resolveGameId(packageOptions);
-    const version = String(packageOptions.versionName || '').trim();
-    const accessToken = resolveAccessToken(packageOptions);
-    if (!accessToken) {
-        throw new Error('Missing OpenPaaS access token. Pass accessToken in upload options or OPENPAAS_ACCESS_TOKEN/SUD_ACCESS_TOKEN env.');
-    }
-
-    const uploadPackage = await resolveWebUploadPackage(platform, root, options);
-    const uploadPackagePath = uploadPackage.packagePath;
-    const md5 = uploadPackage.md5;
-    const codeVersion = normalizeCodeVersion(packageOptions.codeVersion ?? process.env.OPENPAAS_CODE_VERSION);
-    if (!codeVersion) {
-        throw new Error('Missing codeVersion, cannot upload web package');
-    }
-    const bridgeBuildToken = resolveBridgeBuildToken(packageOptions);
-    if (!bridgeBuildToken) {
-        throw new Error('Missing bridgeBuildToken, cannot upload web package');
-    }
-    const webTokenHash = createSha256(bridgeBuildToken);
-    const terminal = resolveTerminal(platform);
-    const entryPath = resolveEntryPath(root, packageOptions);
-    const baseUrl = resolveUploadBaseUrl(packageOptions);
-    const progress = createUploadProgressReporter(task);
-    const abortController = new AbortController();
-    const restoreAbortBinding = bindUploadAbort(task, abortController);
-
-    console.log(`[web-upload] Upload start: platform=${platform}, game_id=${gameId}, version=${version}, package=${uploadPackagePath}`);
-    progress.report('[web-upload] Preparing package', 0);
-    task.buildExitRes.custom.upload = {
-        pending: true,
-        success: false,
-        package: {
-            path: uploadPackagePath,
-            sourcePath: uploadPackage.sourcePackagePath,
-            md5,
-        },
-        terminal,
-        entryPath,
-        version,
-        codeVersion,
-    };
-
+/** Read one part asynchronously, handling short reads and cancellation without blocking the host. */
+export async function readPartBuffer(path: string, start: number, end: number, signal: AbortSignal): Promise<Buffer> {
+    signal.throwIfAborted();
+    if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || end < start) throw new Error('Invalid upload byte range');
+    const file = await fs.open(path, 'r');
     try {
-        const packageId = await uploadMainPackage(baseUrl, accessToken, {
-            packagePath: uploadPackagePath,
-            gameId,
-            version,
-            secret: uploadPackage.secret,
-            md5,
-            codeVersion,
-            terminal,
-            webTokenHash,
-            entryPath,
-            signal: abortController.signal,
-        });
-        task.buildExitRes.custom.upload = {
-            pending: false,
-            success: true,
-            packageId,
-            package: {
-                path: uploadPackagePath,
-                sourcePath: uploadPackage.sourcePackagePath,
-                md5,
-            },
-            terminal,
-            entryPath,
-            version,
-            codeVersion,
+        const buffer = Buffer.alloc(end - start + 1);
+        let offset = 0;
+        while (offset < buffer.length) {
+            signal.throwIfAborted();
+            const { bytesRead } = await file.read(buffer, offset, Math.min(buffer.length - offset, 1024 * 1024), start + offset);
+            if (!bytesRead) throw new Error('Unexpected end of prepared upload file');
+            offset += bytesRead;
+        }
+        signal.throwIfAborted();
+        return buffer;
+    } finally { await file.close(); }
+}
+
+async function put(path: string, start: number, end: number, signed: Credential, signal: AbortSignal,
+    buffered = false, beforeSend?: () => void): Promise<void> {
+    const headers = { ...signed.upload_headers };
+    const lengthHeader = Object.keys(headers).filter(name => name.toLowerCase() === 'content-length');
+    if (lengthHeader.length > 1 || (lengthHeader.length === 1 && headers[lengthHeader[0]] !== String(end - start + 1))) {
+        throw new Error('Signed Content-Length does not match upload byte range');
+    }
+    if (!lengthHeader.length) headers['Content-Length'] = String(end - start + 1);
+    // Whole-file PUT remains streamed; only multipart uploads allocate one complete part.
+    const buffer = buffered ? await readPartBuffer(path, start, end, signal) : undefined;
+    signal.throwIfAborted();
+    beforeSend?.();
+    const stream = buffer ? undefined : createReadStream(path, { start, end, signal });
+    try {
+        const response = await fetch(signed.upload_url, {
+            method: 'PUT', redirect: 'error', signal: AbortSignal.any([signal, AbortSignal.timeout(120000)]),
+            headers,
+            body: (buffer || stream) as unknown as BodyInit,
+            ...(stream ? { duplex: 'half' } : {}),
+        } as RequestInit);
+        await response.body?.cancel();
+        if (!response.ok) throw new ProtocolError(response.status);
+    } finally { stream?.destroy(); }
+}
+
+/** Resumes only frozen ciphertext. No context fetch or encryption is allowed here. */
+export async function uploadPrepared(base: string, buildId: string, apiOptions: ApiOptions,
+    binding: { baseUrl: string; gameId: string; version: string }, signal: AbortSignal,
+    dependencies: UploadDependencies = {}): Promise<Record<string, unknown>> {
+    apiOptions = normalizeApiOptions(apiOptions);
+    if (apiOptions.baseUrl !== binding.baseUrl) throw new Error('Upload API URL does not match prepared binding');
+    const dir = recordDir(base, buildId);
+    const lockPath = join(dir, 'upload.lock');
+    // Exclusive across processes. A crash leaves a lock requiring explicit operator recovery.
+    const lock = await fs.open(lockPath, 'wx', 0o600).catch(() => { throw new Error('Upload is locked; verify no uploader is running before removing upload.lock'); });
+    try {
+        await lock.writeFile(JSON.stringify({ pid: process.pid, createdAt: new Date().toISOString() }));
+        const record: RecordData = JSON.parse(await fs.readFile(join(dir, 'record.json'), 'utf8'));
+        if (record.schema !== 1 || record.buildId !== buildId || record.identity !== tokenIdentity(apiOptions.accessToken) || record.baseUrl !== binding.baseUrl
+            || record.request.game_id !== decimalId(binding.gameId) || record.request.type !== 'web-mobile'
+            || record.request.metadata.version !== binding.version) throw new Error('Upload environment/account/game/version does not match prepared material');
+        const path = join(dir, 'package.bin');
+        if ((await fs.stat(path)).size !== record.request.file.file_size || await digest(path, 'sha256', signal) !== record.sha256) {
+            throw new Error('Prepared upload ciphertext is missing or changed; rebuild required');
+        }
+        const now = dependencies.now || Date.now;
+        const sleep = dependencies.sleep || (async (ms, s) => { await delay(ms, undefined, { signal: s }); });
+        const send = dependencies.put || put;
+        const wait = (value: unknown) => {
+            const ms = typeof value === 'number' && Number.isFinite(value) ? Math.max(1000, value) : 3000;
+            if (ms > 15 * 60 * 1000) throw new Error('Server requests a longer backoff; resume this upload later');
+            return sleep(ms, signal);
         };
-        progress.report(`[web-upload] Upload completed: package_id=${packageId}`, 1);
-        console.log(`[web-upload] Upload success: package_id=${packageId}`);
-    } catch (error) {
-        const reason = error instanceof Error ? error.message : String(error);
-        task.buildExitRes.custom.upload = {
-            pending: false,
-            success: false,
-            reason,
-            package: {
-                path: uploadPackagePath,
-                sourcePath: uploadPackage.sourcePackagePath,
-                md5,
-            },
-            terminal,
-            entryPath,
-            version,
-            codeVersion,
+        const call = (endpoint: string, body: unknown) => api(apiOptions, endpoint, body, signal);
+        const signatures = new Map<number, Credential>();
+        const multipart = record.request.mode === 'presigned_multipart';
+        const parts = record.request.file.parts || [];
+        const remember = async (response: Record<string, any>, initial: boolean, requested?: number[]) => {
+            const id = decimalId(response.upload_package_id);
+            if (initial) { record.uploadId = id; await save(dir, record); }
+            if (id !== record.uploadId || response.mode !== record.request.mode) throw new Error('Upload signature binding mismatch');
+            deadline(response.upload_deadline); deadline(response.confirm_deadline);
+            if (deadline(response.confirm_deadline) < deadline(response.upload_deadline)) throw new Error('Invalid upload windows');
+            if (initial) {
+                record.uploadDeadline = response.upload_deadline;
+                record.confirmDeadline = response.confirm_deadline;
+                await save(dir, record);
+            } else if (record.uploadDeadline !== response.upload_deadline || record.confirmDeadline !== response.confirm_deadline) {
+                throw new Error('Refresh changed upload deadlines');
+            }
+            if (multipart) {
+                if (response.chunk_size !== record.chunkSize || response.part_count !== parts.length || !Array.isArray(response.part_urls)) throw new Error('Invalid multipart plan');
+                const seen = new Set<number>();
+                for (const raw of response.part_urls) {
+                    const n = raw.part_number;
+                    if (!parts.some(p => p.part_number === n) || seen.has(n) || (requested && !requested.includes(n))) throw new Error('Invalid signed part number');
+                    seen.add(n); signatures.set(n, credential(raw));
+                }
+                if (initial && seen.size !== parts.length) throw new Error('Initial signatures missing parts');
+            } else signatures.set(0, credential(response));
+            for (const signed of signatures.values()) {
+                if (deadline(signed.url_expires_at) > deadline(response.upload_deadline)) throw new Error('Signed URL exceeds upload deadline');
+            }
         };
-        progress.report(`[web-upload] Upload failed: ${reason}`, 0);
-        console.error(`[web-upload] Upload failed: ${reason}`);
-        throw error;
-    } finally {
-        restoreAbortBinding();
-    }
-}
-
-export async function onAfterUpload(task: IBuildStageTask) {
-    const uploadResult = task.buildExitRes.custom.upload;
-    if (uploadResult?.pending) {
-        console.log(`[web-upload] Upload task started: ${JSON.stringify(uploadResult)}`);
-    } else if (uploadResult) {
-        console.log(`[web-upload] Upload completed: ${JSON.stringify(uploadResult)}`);
-    }
-}
-
-function getPackageOptions(platform: string, options: IWebUploadTaskOption): IWebUploadOptions {
-    return (options.packages?.[platform] || {}) as IWebUploadOptions;
-}
-
-function resolveGameId(options: IWebUploadOptions): string {
-    return String(options.appid || options.app_id || '').trim();
-}
-
-function resolveAccessToken(options: IWebUploadOptions): string {
-    return String(options.accessToken || process.env.OPENPAAS_ACCESS_TOKEN || process.env.SUD_ACCESS_TOKEN || '').trim();
-}
-
-function resolveBridgeBuildToken(options: IWebUploadOptions): string {
-    return String(options.bridgeBuildToken || '').trim();
-}
-
-function resolveTerminal(platform: string): string {
-    if (platform === 'web-desktop') {
-        return '1';
-    }
-    if (platform === 'web-mobile') {
-        return '2';
-    }
-    throw new Error(`Unsupported web upload platform: ${platform}`);
-}
-
-function resolveEntryPath(root: string, options: IWebUploadOptions): string | undefined {
-    const configuredEntryPath = String(options.entryPath || '').trim().replace(/\\/g, '/');
-    if (configuredEntryPath) {
-        return configuredEntryPath;
-    }
-    return existsSync(join(root, 'index.html')) ? 'index.html' : undefined;
-}
-
-function resolveUploadBaseUrl(options: IWebUploadOptions): string {
-    const customBaseUrl = String(process.env.OPENPAAS_UPLOAD_BASE_URL || '').trim();
-    if (customBaseUrl) {
-        return customBaseUrl.replace(/\/$/, '');
-    }
-    const env = normalizeUploadEnv(options.uploadEnv)
-        ?? normalizeUploadEnv(process.env.OPENPAAS_UPLOAD_ENV)
-        ?? normalizeUploadEnv(process.env.SUD_UPLOAD_ENV)
-        ?? 'prod';
-    return UPLOAD_BASE_URLS[env];
-}
-
-function normalizeUploadEnv(value: unknown): UploadEnv | undefined {
-    return value === 'dev' || value === 'fat' || value === 'prod' ? value : undefined;
-}
-
-function normalizeCodeVersion(value: unknown): string | undefined {
-    if (value === undefined || value === null) {
-        return undefined;
-    }
-    const normalized = String(value).trim();
-    return normalized || undefined;
-}
-
-async function resolveWebUploadPackage(platform: string, root: string, options: IWebUploadTaskOption): Promise<WebUploadPackageInfo> {
-    const outputName = options.outputName || basename(root) || platform;
-    const outputPath = join(dirname(root), `${outputName}.zip`);
-    const encryptedOutputPath = join(dirname(root), `${outputName}.zip.enc`);
-    await zipDirectory(root, outputPath);
-    const md5 = computeFileMd5(outputPath);
-    const secret = encryptPackage(outputPath, encryptedOutputPath);
-    return {
-        packagePath: encryptedOutputPath,
-        sourcePackagePath: outputPath,
-        md5,
-        secret,
-    };
-}
-
-function encryptPackage(inputPath: string, outputPath: string): string {
-    const secret = randomBytes(AES_128_GCM_KEY_BYTES).toString('hex');
-    const key = Buffer.from(secret, 'hex');
-    const iv = randomBytes(AES_GCM_IV_BYTES);
-    const cipher = createCipheriv('aes-128-gcm', key, iv);
-    const encrypted = Buffer.concat([
-        cipher.update(readFileSync(inputPath)),
-        cipher.final(),
-    ]);
-    const authTag = cipher.getAuthTag();
-    outputFileSync(outputPath, Buffer.concat([iv, encrypted, authTag]));
-    return secret;
-}
-
-async function zipDirectory(root: string, outputPath: string) {
-    const jsZip = new JsZip();
-    const filesToCompress: string[] = [];
-    collectFiles(filesToCompress, root);
-    const options = {
-        date: new Date('2021.06.21 06:00:00Z'),
-        createFolders: false,
-    };
-    filesToCompress.forEach((filePath) => {
-        let targetPath = relative(root, filePath);
-        targetPath = targetPath.replace(/\\/g, '/');
-        jsZip.file(targetPath, readFileSync(filePath), options);
-    });
-    const content = await jsZip.generateAsync({
-        type: 'nodebuffer',
-        compression: 'DEFLATE',
-        compressionOptions: {
-            level: 9,
-        },
-    });
-    outputFileSync(outputPath, content);
-}
-
-function collectFiles(output: string[], dirname: string) {
-    const dirlist = readdirSync(dirname);
-    dirlist.forEach((item) => {
-        const absolutePath = join(dirname, item);
-        const statInfo = statSync(absolutePath);
-        if (statInfo.isDirectory()) {
-            collectFiles(output, absolutePath);
-        } else {
-            output.push(absolutePath);
-        }
-    });
-}
-
-async function uploadMainPackage(baseUrl: string, accessToken: string, params: {
-    packagePath: string;
-    gameId: string;
-    version: string;
-    secret: string;
-    md5: string;
-    codeVersion: string;
-    terminal: string;
-    webTokenHash: string;
-    entryPath?: string;
-    signal?: AbortSignal;
-}): Promise<string> {
-    const fields: Record<string, string> = {
-        game_id: params.gameId,
-        code_version: params.codeVersion,
-        terminal: params.terminal,
-        version: params.version,
-        web_token_hash: params.webTokenHash,
-        md5: params.md5,
-        secret: params.secret,
-    };
-    if (params.entryPath) {
-        fields.entry_path = params.entryPath;
-    }
-
-    const response = await uploadPackageWithRetry<UploadMainPackageResponse>(baseUrl, accessToken, WEB_PACKAGE_UPLOAD_API, params.packagePath, fields, params.signal);
-    const packageId = response.package_id;
-    if (!packageId) {
-        throw new Error('Package upload succeeded but no package_id returned');
-    }
-    return packageId;
-}
-
-async function uploadPackageWithRetry<T>(baseUrl: string, accessToken: string, apiPath: string, packagePath: string, fields: Record<string, string>, signal?: AbortSignal): Promise<T> {
-    for (let attempt = 0; attempt <= MAX_UPLOAD_RETRIES; attempt++) {
-        try {
-            throwIfUploadAborted(signal);
-            return await uploadPackage<T>(baseUrl, accessToken, apiPath, packagePath, fields, signal);
-        } catch (error) {
-            if (signal?.aborted || !shouldRetryUpload(error) || attempt === MAX_UPLOAD_RETRIES) {
-                throw error;
+        if (!record.uploadId) {
+            if (record.initialSent) throw new Error('Initial signing outcome unknown; do not replay. Rebuild to create new material.');
+            for (let attempt = 0; ; attempt++) {
+                signal.throwIfAborted();
+                record.initialSent = true;
+                await save(dir, record); // Persist before sending a non-idempotent request.
+                try { await remember(await call('/upload-url', record.request), true); break; }
+                catch (error) {
+                    if (!(error instanceof ProtocolError) || error.code !== 48014 || record.uploadId) throw error;
+                    record.initialSent = false;
+                    await save(dir, record);
+                    if (attempt >= 2) throw error;
+                    await wait(error.data.retry_after_ms);
+                }
             }
-            const delay = getRetryDelay(error, attempt);
-            console.warn(`[web-upload] Retry ${attempt + 1}/${MAX_UPLOAD_RETRIES} after ${delay}ms: ${error instanceof Error ? error.message : String(error)}`);
-            await waitForUploadRetry(delay, signal);
         }
-    }
-    throw new Error('Upload retry loop exited unexpectedly');
-}
-
-async function uploadPackage<T>(baseUrl: string, accessToken: string, apiPath: string, packagePath: string, fields: Record<string, string>, signal?: AbortSignal): Promise<T> {
-    const form = new FormData();
-    const fileBuffer = readFileSync(packagePath);
-    form.append('package', new Blob([new Uint8Array(fileBuffer)]), basename(packagePath));
-    Object.entries(fields).forEach(([key, value]) => form.append(key, value));
-
-    console.log(`[web-upload] POST ${apiPath}: package=${packagePath}, fields=${Object.keys(fields).join(',')}`);
-    const response = await fetch(`${baseUrl}${apiPath}`, {
-        method: 'POST',
-        headers: {
-            'x-sud-at': accessToken,
-            'x-sud-encrypt-request': 'true',
-        },
-        body: form,
-        signal,
-    });
-
-    if (!response.ok) {
-        throw new UploadHttpError(`Upload request failed: HTTP ${response.status}`, response.status, response.headers.get('retry-after'));
-    }
-
-    const result = await response.json() as OpenPaasResponse<T>;
-    if (result.ret_code !== 0) {
-        throw new Error(`Upload API error: ${result.ret_code} ${result.ret_msg}`);
-    }
-    return result.data;
-}
-
-function createUploadProgressReporter(task: IBuildStageTask) {
-    const taskWithProgress = task as BuildStageTaskWithProgress;
-    let reportedProgress = 0;
-    return {
-        report(message: string, completedPackages: number) {
-            const nextProgress = Math.max(0, Math.min(UPLOAD_STAGE_PROGRESS_WEIGHT, completedPackages * UPLOAD_STAGE_PROGRESS_WEIGHT));
-            const increment = Math.max(0, nextProgress - reportedProgress);
-            reportedProgress = nextProgress;
-            if (typeof taskWithProgress.updateProcess === 'function') {
-                taskWithProgress.updateProcess(message, increment);
-            } else {
-                console.log(message);
-            }
-        },
-    };
-}
-
-function bindUploadAbort(task: IBuildStageTask, controller: AbortController): () => void {
-    const taskWithProgress = task as BuildStageTaskWithProgress;
-    if (typeof taskWithProgress.break !== 'function') {
-        return () => {};
-    }
-    const originalBreak = taskWithProgress.break;
-    taskWithProgress.break = function(reason: string) {
-        controller.abort(new Error(reason));
-        return originalBreak.call(this, reason);
-    };
-    return () => {
-        taskWithProgress.break = originalBreak;
-    };
-}
-
-function throwIfUploadAborted(signal?: AbortSignal) {
-    if (signal?.aborted) {
-        throw signal.reason instanceof Error ? signal.reason : new Error('Upload aborted');
-    }
-}
-
-function waitForUploadRetry(delay: number, signal?: AbortSignal) {
-    return new Promise<void>((resolve, reject) => {
-        const onAbort = () => {
-            clearTimeout(timer);
-            reject(signal!.reason instanceof Error ? signal!.reason : new Error('Upload aborted'));
+        const body = { upload_package_id: record.uploadId };
+        const succeeded = async (raw: unknown) => {
+            const result = object(raw);
+            decimalId(result.package_id);
+            if (result.game_id !== record.request.game_id || result.code_version !== record.request.code_version
+                || result.type !== 'web-mobile' || result.version !== record.request.metadata.version) throw new Error('Registered package binding mismatch');
+            record.state = 'SUCCEEDED';
+            record.result = { package_id: result.package_id, game_id: result.game_id, code_version: result.code_version, type: result.type, version: result.version };
+            await save(dir, record);
+            return record.result;
         };
-        const timer = setTimeout(() => {
-            signal?.removeEventListener('abort', onAbort);
-            resolve();
-        }, delay);
-        if (signal) {
-            if (signal.aborted) {
-                clearTimeout(timer);
-                reject(signal.reason instanceof Error ? signal.reason : new Error('Upload aborted'));
-                return;
+        let completeFailed = false;
+        let failures = 0;
+        const until = now() + 15 * 60 * 1000;
+        for (let iteration = 0; iteration < 300 && now() < until; iteration++) {
+            signal.throwIfAborted();
+            let snapshot: Record<string, any>;
+            try { snapshot = await call('/status', body); }
+            catch (error) {
+                if (signal.aborted) throw error;
+                if (error instanceof ProtocolError && ![429, 500, 502, 503, 504, 48012].includes(error.code)) throw error;
+                if (++failures > 3) throw new Error('Status unavailable; resume later using the same build reference');
+                await wait(error instanceof ProtocolError ? error.data.retry_after_ms : undefined); continue;
             }
-            signal.addEventListener('abort', onAbort, { once: true });
+            if (decimalId(snapshot.upload_package_id) !== record.uploadId) throw new Error('Status upload ID mismatch');
+            const state = snapshot.state;
+            if (typeof state !== 'string') throw new Error('Invalid Web V2 state');
+            if ((ACCEPTED.includes(record.state || '') || record.state === 'SUCCEEDED') && state === 'WAIT_UPLOAD') {
+                throw new Error('Accepted upload regressed to WAIT_UPLOAD; automatic work stopped');
+            }
+            record.state = state;
+            await save(dir, record);
+            if (state === 'SUCCEEDED') {
+                return await succeeded(snapshot.result);
+            }
+            if (TERMINAL.includes(state)) throw new UploadStateError(state, record.uploadId!, snapshot.error_code);
+            if (ACCEPTED.includes(state)) {
+                if (snapshot.next_action !== 'POLL_STATUS') throw new Error('Unexpected next_action for accepted upload');
+                await wait(snapshot.retry_after_ms); continue;
+            }
+            if (state !== 'WAIT_UPLOAD' || snapshot.next_action !== 'UPLOAD') throw new Error('Unknown Web V2 state/action; automatic work stopped');
+            if (!record.uploadDeadline || !record.confirmDeadline) throw new Error('Upload deadlines unavailable; retain upload ID for investigation');
+            if (now() >= deadline(record.confirmDeadline)) throw new Error('Confirmation deadline expired; resume status later or rebuild');
+            let missing: number[] = [];
+            if (multipart) {
+                let progress: Record<string, any>;
+                try { progress = await call('/part/progress', body); }
+                catch (error) {
+                    if (error instanceof ProtocolError && (error.data.next_action === 'POLL_STATUS' || error.code === 48012) && ++failures <= 3) {
+                        await wait(error.data.retry_after_ms); continue;
+                    }
+                    throw error;
+                }
+                if (decimalId(progress.upload_package_id) !== record.uploadId || progress.state !== 1 || progress.part_count !== parts.length
+                    || !Array.isArray(progress.missing_parts) || !Array.isArray(progress.uploaded_parts)) throw new Error('Invalid multipart progress');
+                missing = progress.missing_parts;
+                const uploaded = progress.uploaded_parts.map((p: any) => {
+                    if (typeof p.etag !== 'string' || !p.etag) throw new Error('Missing uploaded part ETag');
+                    return p.part_number;
+                });
+                const all = [...missing, ...uploaded];
+                if (all.length !== parts.length || new Set(all).size !== parts.length || all.some(n => !Number.isInteger(n) || n < 1 || n > parts.length)
+                    || missing.some((n, i) => i > 0 && n <= missing[i - 1])) throw new Error('Incomplete multipart progress');
+            } else if (!record.wholeUploaded && !record.wholeAttempted) missing = [0];
+            if (missing.length) {
+                if (now() >= deadline(record.uploadDeadline)) throw new Error('Upload deadline expired with missing data; no further PUT/refresh allowed');
+                const expired = missing.filter(n => !signatures.has(n) || deadline(signatures.get(n)!.url_expires_at) <= now() + 5000);
+                if (expired.length) {
+                    for (const n of expired) signatures.delete(n);
+                    try {
+                        await remember(await call('/upload-url/refresh', { ...body,
+                            ...(multipart ? { parts: expired.map(n => parts[n - 1]) } : {}) }), false, expired);
+                    } catch (error) {
+                        if (error instanceof ProtocolError && error.data.next_action === 'POLL_STATUS') { await wait(error.data.retry_after_ms); continue; }
+                        if (error instanceof ProtocolError && error.code === 48012 && ++failures <= 3) { await wait(error.data.retry_after_ms); continue; }
+                        throw error;
+                    }
+                    // An empty/subset refresh response requires another authoritative progress check.
+                    if (expired.some(n => !signatures.has(n) || deadline(signatures.get(n)!.url_expires_at) <= now())) { await wait(undefined); continue; }
+                }
+                let next = 0;
+                let stopped = false;
+                const errors: { error: unknown; signed: Credential }[] = [];
+                const worker = async () => {
+                    while (!stopped && next < missing.length) {
+                        const n = missing[next++];
+                        const signed = signatures.get(n)!;
+                        const beforeSend = () => {
+                            signal.throwIfAborted();
+                            if (stopped || now() >= deadline(record.uploadDeadline) || now() >= deadline(signed.url_expires_at)) {
+                                throw new PutDeferred();
+                            }
+                        };
+                        try {
+                            beforeSend();
+                            if (!multipart) { record.wholeAttempted = true; await save(dir, record); }
+                            const start = multipart ? (n - 1) * record.chunkSize : 0;
+                            const end = multipart ? Math.min(start + record.chunkSize, record.request.file.file_size) - 1 : record.request.file.file_size - 1;
+                            await send(path, start, end, signed, signal, multipart, beforeSend);
+                            signal.throwIfAborted();
+                            if (!multipart) { record.wholeUploaded = true; await save(dir, record); }
+                        } catch (error) {
+                            stopped = true; // Stop taking new parts; drain all already-started requests.
+                            if (!(error instanceof PutDeferred)) errors.push({ error, signed });
+                        }
+                    }
+                };
+                const settled = await Promise.allSettled(Array.from({ length: Math.min(missing.length, multipart ? PART_UPLOAD_CONCURRENCY : 1) }, worker));
+                signal.throwIfAborted();
+                for (const result of settled) if (result.status === 'rejected') throw result.reason;
+                for (const { error, signed } of errors) {
+                    // A 403 alone is not proof of expiry. Never loop refreshing permission errors.
+                    if (error instanceof ProtocolError && error.code === 403 && now() < deadline(signed.url_expires_at)) throw error;
+                }
+                failures += errors.length;
+                if (failures > 3) throw new Error('COS upload interrupted; resume the same build reference');
+                // Only now may status/progress/refresh/complete run; none races with a PUT.
+                continue;
+            }
+            if (completeFailed) { if (++failures > 3) throw new Error('Confirmation outcome unresolved; resume status later'); await wait(undefined); }
+            signal.throwIfAborted();
+            if (now() >= deadline(record.confirmDeadline)) throw new Error('Confirmation deadline expired');
+            let response: Record<string, any>;
+            try {
+                // Next iteration always reads authoritative status, including after a lost reply.
+                response = await call('/complete', body);
+            } catch (error) {
+                signal.throwIfAborted();
+                if (error instanceof ProtocolError && error.data.next_action === 'POLL_STATUS') { await wait(error.data.retry_after_ms); continue; }
+                if (error instanceof ProtocolError && ![429, 500, 502, 503, 504, 48012].includes(error.code)) throw error;
+                completeFailed = true;
+                continue;
+            }
+            if (decimalId(response.upload_package_id) !== record.uploadId) throw new Error('Complete upload ID mismatch');
+            if (typeof response.state !== 'string') throw new Error('Invalid complete state');
+            record.state = response.state;
+            await save(dir, record);
+            if (response.state === 'SUCCEEDED') return await succeeded(response.result);
+            if (TERMINAL.includes(response.state)) throw new UploadStateError(response.state, record.uploadId!, response.error_code);
+            if (ACCEPTED.includes(response.state)) {
+                if (response.next_action !== 'POLL_STATUS') throw new Error('Unexpected complete next_action');
+                completeFailed = false;
+                await wait(response.retry_after_ms);
+            } else if (response.state === 'WAIT_UPLOAD' && response.next_action === 'UPLOAD') {
+                completeFailed = true;
+            } else throw new Error('Unknown complete state/action; automatic work stopped');
         }
-    });
-}
-
-function shouldRetryUpload(error: unknown): boolean {
-    if (error instanceof UploadHttpError) {
-        if (error.status === 413) {
-            return false;
-        }
-        return error.status === 429 || !error.status || error.status >= 500;
-    }
-    return error instanceof TypeError;
-}
-
-function getRetryDelay(error: unknown, attempt: number): number {
-    if (error instanceof UploadHttpError && error.status === 429 && error.retryAfter) {
-        const retryAfterSeconds = Number.parseInt(error.retryAfter, 10);
-        if (!Number.isNaN(retryAfterSeconds) && retryAfterSeconds >= 0) {
-            return retryAfterSeconds * 1000;
-        }
-        return 5000;
-    }
-    return Math.pow(2, attempt) * 1000;
-}
-
-function computeFileMd5(filePath: string): string {
-    const buffer = readFileSync(filePath);
-    return createHash('md5').update(buffer).digest('hex');
-}
-
-function createSha256(value: string): string {
-    return createHash('sha256').update(value).digest('hex');
+        throw new Error('Upload remains pending; resume later with the same build reference');
+    } finally { await lock.close(); await fs.rm(lockPath, { force: true }); }
 }
