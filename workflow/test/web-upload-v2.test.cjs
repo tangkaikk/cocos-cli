@@ -6,7 +6,7 @@ const path = require('node:path');
 const { createDecipheriv, createHash } = require('node:crypto');
 require('ts-node').register({ transpileOnly: true });
 const { prepare, parseContext, recordDir, save } = require('../../src/core/builder/platforms/web-common/v2/material.ts');
-const { uploadPrepared } = require('../../src/core/builder/platforms/web-common/v2/upload.ts');
+const { uploadPrepared, readPartBuffer } = require('../../src/core/builder/platforms/web-common/v2/upload.ts');
 const { api, createTransport, setPinkTransportFactory, decimalId, ProtocolError, UploadHttpError } = require('../../src/core/builder/platforms/web-common/v2/transport.ts');
 const { crc_64_xz } = require('js-crc/models');
 const JsZip = require('jszip');
@@ -15,7 +15,7 @@ const context = { code_version: '9007199254740994', policy_version: '1', max_fil
     upload_config: { chunk_size: 64, chunk_threshold: 1e6 }, multipart_checksum: 'CRC64_ECMA' };
 const now = Date.parse('2026-12-31T00:00:00Z');
 const iso = delta => new Date(now + delta).toISOString();
-async function fixture(t, multipart = false) {
+async function fixture(t, multipart = false, chunkSize = 64) {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), 'web-v2-test-'));
     t.after(() => fs.rm(root, { recursive: true, force: true }));
     const source = path.join(root, 'source');
@@ -24,7 +24,7 @@ async function fixture(t, multipart = false) {
     await fs.writeFile(path.join(source, 'index.html'), '<html><script>hello()</script></html>');
     await fs.writeFile(path.join(source, 'cocos.compile.config.json'), 'MUST_NOT_BE_IN_ZIP');
     const key = Buffer.alloc(32, 5);
-    const config = { ...context, upload_config: { ...context.upload_config, chunk_threshold: multipart ? 1 : 1e6 } };
+    const config = { ...context, upload_config: { ...context.upload_config, chunk_size: chunkSize, chunk_threshold: multipart ? 1 : 1e6 } };
     const record = await prepare(source, base, config, key, binding, new AbortController().signal);
     assert(key.every(x => x === 0));
     return { source, base, record, dir: recordDir(base, record.buildId), config };
@@ -221,15 +221,15 @@ test('empty refresh response reconciles again instead of using superseded signat
     assert.equal(progressCalls, 2);
 });
 
-test('real PUT stream sends exact encrypted byte ranges and only signed headers', async t => {
+test('buffered multipart PUT sends exact encrypted byte ranges and only signed headers', async t => {
     const f = await fixture(t, true); const uploaded = new Set(); let done = false;
     const bytes = await fs.readFile(path.join(f.dir, 'package.bin'));
     const original = global.fetch;
     global.fetch = async (url, init) => {
         const n = Number(new URL(url).pathname.split('-').pop());
-        const chunks = [];
-        for await (const chunk of init.body) chunks.push(chunk);
-        const received = Buffer.concat(chunks);
+        assert(Buffer.isBuffer(init.body));
+        assert.equal(init.duplex, undefined);
+        const received = init.body;
         assert.equal(init.method, 'PUT'); assert.equal(init.redirect, 'error');
         assert.equal(init.headers['x-sud-at'], undefined);
         assert.equal(init.headers['x-sud-encrypt-request'], undefined);
@@ -260,6 +260,83 @@ test('real PUT stream sends exact encrypted byte ranges and only signed headers'
     try { await uploadPrepared(f.base, f.record.buildId, tr, binding, new AbortController().signal, deps); }
     finally { global.fetch = original; }
     assert.equal(uploaded.size, f.record.request.file.parts.length);
+});
+
+for (const mode of ['success', 'failure', 'cancel', 'deadline']) {
+    test(`multipart concurrency drains in-flight PUTs before reconciliation: ${mode}`, { timeout: 10000 }, async t => {
+        const f = await fixture(t, true, 32);
+        const uploaded = new Set(), calls = [], started = [], gates = [];
+        const controller = new AbortController();
+        let active = 0, maximum = 0, done = false, clock = now, notify;
+        const threeStarted = new Promise(resolve => { notify = resolve; });
+        const tr = transport(p => {
+            assert.equal(active, 0, `${p} raced with a PUT`);
+            calls.push(p);
+            if (p === '/upload-url') return signature(f.record);
+            if (p === '/status') return status(done ? 'SUCCEEDED' : 'WAIT_UPLOAD');
+            if (p === '/part/progress') return { upload_package_id: '123', state: 1, part_count: f.record.request.file.parts.length,
+                missing_parts: f.record.request.file.parts.map(p => p.part_number).filter(n => !uploaded.has(n)),
+                uploaded_parts: [...uploaded].map(n => ({ part_number: n, etag: 'ok' })) };
+            if (p === '/complete') { assert.equal(uploaded.size, f.record.request.file.parts.length); done = true; return status('CONFIRMING'); }
+            throw new Error(p);
+        });
+        const task = uploadPrepared(f.base, f.record.buildId, tr, binding, controller.signal, {
+            ...deps, now: () => clock,
+            put: async (_path, start, _end, _signed, signal, buffered, beforeSend) => {
+                assert.equal(buffered, true); beforeSend();
+                const n = start / f.record.chunkSize + 1;
+                started.push(n); active++; maximum = Math.max(maximum, active);
+                try {
+                    if (started.length <= 3) {
+                        const gate = new Promise((resolve, reject) => gates.push({ resolve, reject }));
+                        if (started.length === 3) notify();
+                        await gate;
+                    }
+                    signal.throwIfAborted(); uploaded.add(n);
+                } finally { active--; }
+            },
+        });
+        const outcome = task.then(value => ({ value }), error => ({ error }));
+        await threeStarted;
+        assert(f.record.request.file.parts.length > 3);
+        assert.deepEqual(started, [1, 2, 3]);
+        const callCount = calls.length;
+        if (mode === 'cancel') controller.abort(new Error('test cancellation'));
+        if (mode === 'deadline') clock = now + 61000;
+        if (mode === 'failure') gates[0].reject(new Error('temporary PUT failure'));
+        else gates[0].resolve();
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal(calls.length, callCount);
+        await fs.stat(path.join(f.dir, 'upload.lock'));
+        if (mode !== 'success') assert.deepEqual(started, [1, 2, 3]);
+        else assert(started.length > 3, 'free slot should take queued parts');
+        gates[1].resolve(); gates[2].resolve();
+        const result = await outcome;
+        assert.equal(maximum, 3); assert.equal(active, 0);
+        await assert.rejects(fs.stat(path.join(f.dir, 'upload.lock')), { code: 'ENOENT' });
+        if (mode === 'cancel' || mode === 'deadline') {
+            assert.match(result.error.message, mode === 'cancel' ? /cancellation/ : /deadline expired/);
+            assert(!calls.includes('/complete'));
+        } else {
+            assert.equal(result.error, undefined);
+            assert.equal(result.value.package_id, '456');
+            assert.equal(started.filter(n => n === 1).length, mode === 'failure' ? 2 : 1);
+            assert.equal(started.filter(n => n === 2).length, 1);
+            assert.equal(started.filter(n => n === 3).length, 1);
+        }
+    });
+}
+
+test('asynchronous part reader handles ranges, EOF and cancellation', async t => {
+    const f = await fixture(t);
+    const file = path.join(f.dir, 'package.bin');
+    const bytes = await fs.readFile(file);
+    const controller = new AbortController();
+    assert.deepEqual(await readPartBuffer(file, 3, bytes.length - 1, controller.signal), bytes.subarray(3));
+    await assert.rejects(readPartBuffer(file, 0, bytes.length, controller.signal), /Unexpected end/);
+    await assert.rejects(readPartBuffer(file, -1, 2, controller.signal), /Invalid upload byte range/);
+    controller.abort(new Error('cancel read'));
+    await assert.rejects(readPartBuffer(file, 0, 1, controller.signal), /cancel read/);
 });
 
 test('exclusive lock and accepted-state regression prevent additional uploads', async t => {

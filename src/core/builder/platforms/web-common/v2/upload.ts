@@ -12,6 +12,8 @@ export interface UploadDependencies {
 }
 const TERMINAL = ['UPLOAD_FAILED', 'PROCESSING_FAILED', 'REGISTRATION_FAILED', 'REGISTRATION_UNKNOWN', 'CANCELLED'];
 const ACCEPTED = ['CONFIRMING', 'PROCESSING'];
+const PART_UPLOAD_CONCURRENCY = 3;
+class PutDeferred extends Error {}
 
 export class UploadStateError extends Error {
     constructor(public readonly state: string, public readonly uploadId: string, code: unknown) {
@@ -33,23 +35,48 @@ function credential(raw: unknown): Credential {
     return { upload_url: value.upload_url, upload_headers: headers, url_expires_at: value.url_expires_at };
 }
 
-async function put(path: string, start: number, end: number, signed: Credential, signal: AbortSignal): Promise<void> {
+/** Read one part asynchronously, handling short reads and cancellation without blocking the host. */
+export async function readPartBuffer(path: string, start: number, end: number, signal: AbortSignal): Promise<Buffer> {
+    signal.throwIfAborted();
+    if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || end < start) throw new Error('Invalid upload byte range');
+    const file = await fs.open(path, 'r');
+    try {
+        const buffer = Buffer.alloc(end - start + 1);
+        let offset = 0;
+        while (offset < buffer.length) {
+            signal.throwIfAborted();
+            const { bytesRead } = await file.read(buffer, offset, Math.min(buffer.length - offset, 1024 * 1024), start + offset);
+            if (!bytesRead) throw new Error('Unexpected end of prepared upload file');
+            offset += bytesRead;
+        }
+        signal.throwIfAborted();
+        return buffer;
+    } finally { await file.close(); }
+}
+
+async function put(path: string, start: number, end: number, signed: Credential, signal: AbortSignal,
+    buffered = false, beforeSend?: () => void): Promise<void> {
     const headers = { ...signed.upload_headers };
     const lengthHeader = Object.keys(headers).filter(name => name.toLowerCase() === 'content-length');
     if (lengthHeader.length > 1 || (lengthHeader.length === 1 && headers[lengthHeader[0]] !== String(end - start + 1))) {
         throw new Error('Signed Content-Length does not match upload byte range');
     }
     if (!lengthHeader.length) headers['Content-Length'] = String(end - start + 1);
-    const stream = createReadStream(path, { start, end, signal });
+    // Whole-file PUT remains streamed; only multipart uploads allocate one complete part.
+    const buffer = buffered ? await readPartBuffer(path, start, end, signal) : undefined;
+    signal.throwIfAborted();
+    beforeSend?.();
+    const stream = buffer ? undefined : createReadStream(path, { start, end, signal });
     try {
         const response = await fetch(signed.upload_url, {
             method: 'PUT', redirect: 'error', signal: AbortSignal.any([signal, AbortSignal.timeout(120000)]),
             headers,
-            body: stream as unknown as BodyInit, duplex: 'half',
+            body: (buffer || stream) as unknown as BodyInit,
+            ...(stream ? { duplex: 'half' } : {}),
         } as RequestInit);
         await response.body?.cancel();
         if (!response.ok) throw new ProtocolError(response.status);
-    } finally { stream.destroy(); }
+    } finally { stream?.destroy(); }
 }
 
 /** Resumes only frozen ciphertext. No context fetch or encryption is allowed here. */
@@ -205,25 +232,43 @@ export async function uploadPrepared(base: string, buildId: string, transport: P
                     // An empty/subset refresh response requires another authoritative progress check.
                     if (expired.some(n => !signatures.has(n) || deadline(signatures.get(n)!.url_expires_at) <= now())) { await wait(undefined); continue; }
                 }
-                for (const n of missing) {
-                    signal.throwIfAborted();
-                    const signed = signatures.get(n)!;
-                    if (now() >= deadline(record.uploadDeadline) || now() >= deadline(signed.url_expires_at)) break;
-                    if (!multipart) { record.wholeAttempted = true; await save(dir, record); }
-                    const start = multipart ? (n - 1) * record.chunkSize : 0;
-                    const end = multipart ? Math.min(start + record.chunkSize, record.request.file.file_size) - 1 : record.request.file.file_size - 1;
-                    try {
-                        await send(path, start, end, signed, signal);
-                        signal.throwIfAborted();
-                        if (!multipart) { record.wholeUploaded = true; await save(dir, record); }
-                    } catch (error) {
-                        signal.throwIfAborted();
-                        // A 403 alone is not proof of expiry. Never loop refreshing permission errors.
-                        if (error instanceof ProtocolError && error.code === 403 && now() < deadline(signed.url_expires_at)) throw error;
-                        if (++failures > 3) throw new Error('COS upload interrupted; resume the same build reference');
-                        break; // Query status/progress before sending any bytes again.
+                let next = 0;
+                let stopped = false;
+                const errors: { error: unknown; signed: Credential }[] = [];
+                const worker = async () => {
+                    while (!stopped && next < missing.length) {
+                        const n = missing[next++];
+                        const signed = signatures.get(n)!;
+                        const beforeSend = () => {
+                            signal.throwIfAborted();
+                            if (stopped || now() >= deadline(record.uploadDeadline) || now() >= deadline(signed.url_expires_at)) {
+                                throw new PutDeferred();
+                            }
+                        };
+                        try {
+                            beforeSend();
+                            if (!multipart) { record.wholeAttempted = true; await save(dir, record); }
+                            const start = multipart ? (n - 1) * record.chunkSize : 0;
+                            const end = multipart ? Math.min(start + record.chunkSize, record.request.file.file_size) - 1 : record.request.file.file_size - 1;
+                            await send(path, start, end, signed, signal, multipart, beforeSend);
+                            signal.throwIfAborted();
+                            if (!multipart) { record.wholeUploaded = true; await save(dir, record); }
+                        } catch (error) {
+                            stopped = true; // Stop taking new parts; drain all already-started requests.
+                            if (!(error instanceof PutDeferred)) errors.push({ error, signed });
+                        }
                     }
+                };
+                const settled = await Promise.allSettled(Array.from({ length: Math.min(missing.length, multipart ? PART_UPLOAD_CONCURRENCY : 1) }, worker));
+                signal.throwIfAborted();
+                for (const result of settled) if (result.status === 'rejected') throw result.reason;
+                for (const { error, signed } of errors) {
+                    // A 403 alone is not proof of expiry. Never loop refreshing permission errors.
+                    if (error instanceof ProtocolError && error.code === 403 && now() < deadline(signed.url_expires_at)) throw error;
                 }
+                failures += errors.length;
+                if (failures > 3) throw new Error('COS upload interrupted; resume the same build reference');
+                // Only now may status/progress/refresh/complete run; none races with a PUT.
                 continue;
             }
             if (completeFailed) { if (++failures > 3) throw new Error('Confirmation outcome unresolved; resume status later'); await wait(undefined); }
